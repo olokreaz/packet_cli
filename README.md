@@ -31,16 +31,75 @@ packet_cli recv --udp -port 5006 -- examples/udp_echo.cpp
 packet_cli -h localhost -port 5006 --udp -- examples/udp_echo.cpp name="bob" count=3 --reply
 ```
 
-## Сборка
+## Сборка под Arch Linux
 
-Нужны `clang`, `llvm` (с `libclang-cpp`), `cmake ≥ 3.20`, `ninja`. Проверено на
-clang/LLVM 23.1.5.
+Всё нужное есть в официальных репозиториях Arch, AUR не нужен:
 
 ```bash
+sudo pacman -Syu --needed clang llvm cmake ninja git
+```
+
+Кто за что отвечает:
+
+| пакет | что даёт |
+|---|---|
+| `clang` | сам `clang++` и C++-API-заголовки `/usr/include/clang/**` (`CompilerInstance`, `EmitLLVMOnlyAction`, `driver::Driver`) |
+| `clang-libs` | `libclang-cpp.so` — тяжёлая библиотека clang; ставится зависимостью `clang` |
+| `llvm` | `llvm-config`, `LLVMConfig.cmake` (`/usr/lib/cmake/llvm`) |
+| `llvm-libs` | `libLLVM.so` — монолитная LLVM; ставится зависимостью `llvm` |
+| `cmake` (≥ 3.20), `ninja` | сборка |
+
+Версия: проверено на **clang/LLVM 23.1.5** и cmake 4.5. Минимум — LLVM 17:
+`LLJIT`, `DynamicLibrarySearchGenerator` и `EmitLLVMOnlyAction` появились к 17-й.
+Один нюанс переносимости: `src/engine.cpp` включает `llvm/TargetParser/Host.h`
+(так `sys::getDefaultTargetTriple()` называется с LLVM 19); на LLVM 17–18 замени
+этот include на `llvm/Support/Host.h` — остальной код не меняется.
+
+```bash
+git clone git@github.com:olokreaz/packet_cli.git
+cd packet_cli
 cmake -S . -B build -G Ninja
-cmake --build build
+cmake --build build -j"$(nproc)"
 ./build/packet_cli --help
 ```
+
+Пара нюансов именно для Arch:
+
+* Arch собирает clang с `LLVM_LINK_LLVM_DYLIB=ON`, поэтому `libclang-cpp` и `libLLVM`
+  совпадают по версии и линковать отдельные LLVM-компоненты не нужно — в `CMakeLists.txt`
+  стоит просто `target_link_libraries(packet_cli PRIVATE clang-cpp LLVM)`.
+* В `project(... LANGUAGES C CXX)` язык C нужен не для кода: `find_package(LLVM CONFIG)`
+  внутри `FindLibEdit` вызывает `check_include_file()` с `.c`, и без включённого C
+  конфигурация падает с `try_compile() works only for enabled languages`. C-компилятор —
+  обычный `gcc` из `base-devel`; если его нет, укажи clang:
+  `cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++`.
+* Монолитный `libLLVM.so` весит под сотню мегабайт — первая линковка небыстрая, зато
+  потом `build/packet_cli` стартует мгновенно и компилирует скрипты в процессе.
+
+Для тестов (`tests/e2e.sh`, `tests/raw_netns.sh`) нужны `python` (python3), `iproute2`
+(`ss`) и `util-linux` (`unshare`) — в обычной системе уже стоят.
+
+### Права на raw-сокеты
+
+`--raw` требует `CAP_NET_RAW`. Вместо `sudo` на каждый запуск можно один раз выдать
+capability бинарнику (`setcap` из пакета `libcap`, уже стоит):
+
+```bash
+sudo setcap cap_net_raw+eip build/packet_cli
+getcap build/packet_cli          # cap_net_raw=eip
+```
+
+Альтернатива без изменения бинарника — гонять raw в приватном netns:
+`unshare -r -n …` (см. `tests/raw_netns.sh`).
+
+## Сборка на других дистрибутивах
+
+Нужны те же компоненты: `clang` с C++ API (библиотека `libclang-cpp` + заголовки
+`clang/**`), `llvm` с `LLVMConfig.cmake`/`llvm-config`, `cmake ≥ 3.20`, `ninja`.
+Debian/Ubuntu: `apt install clang llvm-dev cmake ninja-build`, плюс dev-пакет clang
+с заголовками — его имя зависит от версии (`libclang-<N>-dev`, библиотека
+`libclang-cpp<N>`); проверь, что `/usr/include/clang/CodeGen/CodeGenAction.h`
+существует, иначе in-process frontend не соберётся.
 
 ## Командная строка
 
