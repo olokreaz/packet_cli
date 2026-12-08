@@ -23,10 +23,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace pk {
@@ -35,6 +38,10 @@ using u8 = std::uint8_t;
 using u16 = std::uint16_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
+using i8 = std::int8_t;
+using i16 = std::int16_t;
+using i32 = std::int32_t;
+using i64 = std::int64_t;
 using usize = std::uint64_t;
 
 // ------------------------------------------------------------------ buffer --
@@ -482,6 +489,13 @@ public:
   // overload (0 is a null pointer constant).
   Json operator[](int index) const { return index < 0 ? Json() : (*this)[usize(index)]; }
 
+  // Raw text of this value ("42", "\"foo\"", "{\"a\":1}"), useful to hand a
+  // nested document to another parser or to re-emit it verbatim.
+  std::string text() const {
+    if (!b_ || !e_ || e_ < b_) return std::string();
+    return std::string(b_, usize(e_ - b_));
+  }
+
   Json operator[](usize index) const {
     if (kind_ != Array) return Json();
     const char* q = b_ + 1;
@@ -595,11 +609,6 @@ private:
     return true;
   }
 
-  std::string text() const {
-    if (!b_ || !e_ || e_ < b_) return std::string();
-    return std::string(b_, usize(e_ - b_));
-  }
-
   static std::string unescape(const char* s, const char* e) {
     std::string out;
     for (const char* p = s; p && p < e; ++p) {
@@ -626,6 +635,106 @@ private:
   Kind kind_ = Invalid;
 };
 
+// ------------------------------------------------------- typed struct config --
+// A script declares its configuration as a plain struct with defaults, then lets
+// the program fill it from the command line (or from ctx->json):
+//
+//   struct Config {
+//     pk::u32 magic = 0x57524954;
+//     pk::u32 cmd = 0x10;
+//     std::string note = "hello";
+//     bool verbose = false;
+//     void bind(const pk::Ctx* ctx) {
+//       pk::apply(ctx, {PKF(magic), PKF(cmd), PKF(note), PKF(verbose)});
+//     }
+//   };
+//
+//   Config cfg;               // defaults above
+//   cfg.bind(ctx);            // CLI/JSON values override them, types converted
+//
+// Values come from a command line argument with the same name first
+// (`cmd=0x22`), then from the matching member of ctx->json (`--json @file`),
+// otherwise the struct's own default stays. Arguments the struct does not
+// declare are reported on stderr, so a typo is never silent.
+
+template <class T>
+inline T parse_value(const char* text) {
+  const char* t = text ? text : "";
+  if constexpr (std::is_same_v<T, std::string>) {
+    return std::string(t);
+  } else if constexpr (std::is_same_v<T, Json>) {
+    return Json(t);
+  } else if constexpr (std::is_same_v<T, bool>) {
+    return std::strcmp(t, "true") == 0 || std::strcmp(t, "1") == 0 ||
+           std::strcmp(t, "yes") == 0 || std::strcmp(t, "on") == 0;
+  } else if constexpr (std::is_floating_point_v<T>) {
+    return static_cast<T>(std::strtod(t, nullptr));
+  } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
+    return static_cast<T>(std::strtoll(t, nullptr, 0));  // decimal, 0x.., 0..
+  } else if constexpr (std::is_integral_v<T>) {
+    return static_cast<T>(std::strtoull(t, nullptr, 0));
+  } else {
+    static_assert(!sizeof(T), "pk::field: unsupported field type");
+    return T{};
+  }
+}
+
+class Field {
+public:
+  const char* name;
+  void* obj;
+  void (*set)(void* obj, const char* text);
+};
+
+template <class T>
+inline Field field(const char* name, T& value) {
+  return Field{name, &value,
+               [](void* obj, const char* text) { *static_cast<T*>(obj) = parse_value<T>(text); }};
+}
+
+// Fills `fields` from ctx->args, then from ctx->json. Returns how many were set.
+inline int apply(const Ctx* ctx, std::initializer_list<Field> fields) {
+  if (!ctx) return 0;
+  const Json doc(ctx->json);
+  int filled = 0;
+
+  for (const Field& f : fields) {
+    if (!f.name || !f.obj || !f.set) continue;
+    if (const Arg* a = ctx->arg(f.name)) {
+      f.set(f.obj, a->value ? a->value : "");
+      ++filled;
+      continue;
+    }
+    const Json v = doc[f.name];
+    if (!v.valid() || v.kind() == Json::Null) continue;
+    if (v.kind() == Json::String) {
+      const std::string s = v.str();
+      f.set(f.obj, s.c_str());
+    } else if (v.kind() == Json::Bool) {
+      f.set(f.obj, v.boolean() ? "true" : "false");
+    } else {
+      const std::string s = v.text();  // number, array or object, verbatim
+      f.set(f.obj, s.c_str());
+    }
+    ++filled;
+  }
+
+  // Arguments the struct does not declare are most likely typos.
+  for (u32 i = 0; i < ctx->arg_count; ++i) {
+    const char* key = ctx->args ? ctx->args[i].key : nullptr;
+    if (!key) continue;
+    bool known = false;
+    for (const Field& f : fields)
+      if (f.name && std::strcmp(f.name, key) == 0) {
+        known = true;
+        break;
+      }
+    if (!known)
+      std::fprintf(stderr, "script: no config field '%s', argument ignored\n", key);
+  }
+  return filled;
+}
+
 // 4-byte IPv4 address from an integer, e.g. ip4(127, 0, 0, 1).
 inline void ip4(u8 out[4], u8 a, u8 b, u8 c, u8 d) {
   out[0] = a;
@@ -635,3 +744,6 @@ inline void ip4(u8 out[4], u8 a, u8 b, u8 c, u8 d) {
 }
 
 }  // namespace pk
+
+// Short form of pk::field("name", name) for a field that is in scope.
+#define PKF(name) ::pk::field(#name, name)

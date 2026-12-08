@@ -229,11 +229,24 @@ struct ScriptArgs {
       switch (items[i].kind) {
         case pk::ArgFlag:
         case pk::ArgBool:
-        case pk::ArgInt:
-        case pk::ArgFloat:
         case pk::ArgJson:
           json += items[i].value;  // already valid JSON text
           break;
+        case pk::ArgInt: {
+          // `cmd=0x22` is fine on the command line but not in JSON: emit decimal.
+          char buf[32];
+          std::snprintf(buf, sizeof buf, "%lld",
+                        std::strtoll(items[i].value.c_str(), nullptr, 0));
+          json += buf;
+          break;
+        }
+        case pk::ArgFloat: {
+          char buf[64];
+          std::snprintf(buf, sizeof buf, "%.17g",
+                        std::strtod(items[i].value.c_str(), nullptr));
+          json += buf;
+          break;
+        }
         default:
           json_quote(json, items[i].value);
           break;

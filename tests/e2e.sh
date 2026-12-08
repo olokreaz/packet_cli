@@ -33,6 +33,26 @@ $BIN run -- examples/json_packet.cpp cfg='{"a":1}' > "$TMP/nested.txt" 2>&1
 check "json-valued argument survives quoting" \
       "$(grep -q 'ascii: {"cfg":{"a":1}}' "$TMP/nested.txt" && echo 0 || echo 1)"
 
+echo "2b. typed config struct + wire header (magic/code/cmd/crc)"
+$BIN run -- examples/wire_echo.cpp cmd=0x22 note="hi there" > "$TMP/wire.txt" 2>&1
+check "struct fields became the header" \
+      "$(grep -q '57 52 49 54 00 00 00 01  00 00 00 22' "$TMP/wire.txt" && echo 0 || echo 1)"
+crc_bytes=$(python3 - <<'PY'
+import struct, zlib
+hdr = struct.pack(">III", 0x57524954, 1, 0x22) + b"\0\0\0\0"
+crc = zlib.crc32(hdr + b"hi there") & 0xffffffff
+print(" ".join("%02x" % b for b in struct.pack(">I", crc)))
+PY
+)
+check "crc matches an independent crc32-ieee ($crc_bytes)" \
+      "$(grep -q "$crc_bytes" "$TMP/wire.txt" && echo 0 || echo 1)"
+$BIN run --json '{"metric":"mem","samples":9}' -- examples/wire_metrics.cpp > "$TMP/metric.txt" 2>&1
+check "--json document fills the same struct" \
+      "$(grep -q '"metric":"mem","samples":9' "$TMP/metric.txt" && echo 0 || echo 1)"
+$BIN run -- examples/wire_echo.cpp bogus=1 > "$TMP/bogus.txt" 2>&1
+check "unknown config key is reported" \
+      "$(grep -q "no config field 'bogus'" "$TMP/bogus.txt" && echo 0 || echo 1)"
+
 echo "3. udp send + reply"
 python3 - "$TMP" <<'PY' &
 import socket, sys
@@ -86,6 +106,35 @@ wait "${PIDS[-1]}" 2>/dev/null
 check "script parsed the json fields" "$(grep -q 'name="bob", count=3' "$TMP/jrecv.txt" && echo 0 || echo 1)"
 check "script answered with json" \
       "$(grep -q 'reply: {"seen":1,"name":"bob","count":3}' "$TMP/jclient.txt" && echo 0 || echo 1)"
+
+echo "5b. wire ping/pong over udp"
+$BIN recv --udp -port 19311 --timeout 5000 -- examples/wire_echo.cpp > "$TMP/w_srv.txt" 2>&1 &
+PIDS+=($!)
+sleep 0.6
+$BIN -h 127.0.0.1 -port 19311 --udp -- examples/wire_echo.cpp code=7 --reply > "$TMP/w_cli.txt" 2>&1
+wait "${PIDS[-1]}" 2>/dev/null
+check "server verified the frame (crc)" \
+      "$(grep -q 'wire: #1 ok magic=0x57524954 code=7 cmd=0x10(ping)' "$TMP/w_srv.txt" && echo 0 || echo 1)"
+check "client got pong back" "$(grep -q 'cmd=0x90(pong)' "$TMP/w_cli.txt" && echo 0 || echo 1)"
+
+echo "5c. a frame with a broken crc is dropped"
+$BIN recv --udp -port 19312 --timeout 3000 -- examples/wire_echo.cpp > "$TMP/w_bad.txt" 2>&1 &
+PIDS+=($!)
+sleep 0.6
+python3 - <<'PY' > "$TMP/w_bad_cli.txt" 2>&1
+import socket, struct
+frame = struct.pack(">IIII", 0x57524954, 1, 0x10, 0xdeadbeef) + b"bad crc"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.5)
+s.sendto(frame, ("127.0.0.1", 19312))
+try:
+    s.recvfrom(65535); print("reply")
+except socket.timeout:
+    print("no reply")
+PY
+wait "${PIDS[-1]}" 2>/dev/null
+check "server logged the rejection" \
+      "$(grep -q 'rejected (magic or crc)' "$TMP/w_bad.txt" && echo 0 || echo 1)"
+check "nothing was sent back" "$(grep -q 'no reply' "$TMP/w_bad_cli.txt" && echo 0 || echo 1)"
 
 echo "6. tcp send + reply"
 python3 - <<'PY' &

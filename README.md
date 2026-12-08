@@ -70,6 +70,43 @@ packet_cli send|recv|run|ir|build [опции] SCRIPT.cpp [arg]...
 разбирается на стороне скрипта классом `pk::Json`. `--json TEXT|@FILE` подменяет
 `ctx->json` целиком — удобно гонять один и тот же документ из файла.
 
+## Типизированный конфиг: структура, а не ручной разбор
+
+Руками дёргать `ctx->arg_int("cmd")` в каждом месте не нужно: скрипт объявляет обычную
+структуру с дефолтами, а раскладку значений по полям делает `pk::apply` — сам, по именам,
+с приведением типов:
+
+```cpp
+struct Config {
+  pk::u32 magic = 0x57524954;
+  pk::u32 code  = 1;
+  pk::u32 cmd   = 0x10;
+  std::string note = "hello";
+  bool verbose = false;
+
+  void bind(const pk::Ctx* ctx) {          // одна строка на все поля
+    pk::apply(ctx, {PKF(magic), PKF(code), PKF(cmd), PKF(note), PKF(verbose)});
+  }
+};
+
+extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) {
+  Config cfg;      // дефолты из структуры
+  cfg.bind(ctx);   // что дали в CLI/JSON — перекрыло их
+  ...
+}
+```
+
+Порядок разрешения значения: **аргумент CLI** (`cmd=0x22`) → **поле `ctx->json`**
+(`--json '{"cmd":34}'` или `--json @cfg.json`) → **дефолт в структуре**. Тип берётся из
+типа поля: `bool`, любые целые (в т.ч. `pk::u32`, `pk::i64`, hex `0x22` и `0`-префикс),
+`double`, `std::string`, `pk::Json` (вложенный документ). Аргументы, которых в структуре
+нет, печатаются на stderr как `no config field 'x', argument ignored` — опечатка не
+теряется молча.
+
+То есть CLI задаёт только то, что хочешь переопределить; всё остальное — из структуры.
+Один и тот же скрипт запускается и с флагами, и с JSON-файлом конфигурации, и вообще без
+аргументов.
+
 ## Как работает JIT-путь
 
 1. `clang::driver::Driver` прогоняет обычную командную строку `clang++ ... -emit-llvm -c`
@@ -166,6 +203,9 @@ if (j["type"].str() == "ping") out.push_json("{\"pong\":true}");
 | `examples/dns_query.cpp` | сборка DNS-запроса по байтам, разбор A-записей в ответе |
 | `examples/tcp_http_get.cpp` | HTTP-запрос из `ctx->name`/`path`, разбор строк ответа |
 | `examples/raw_udp.cpp` | целая IPv4-датаграмма для `--raw` |
+| `examples/wire_echo.cpp` | заголовок `magic/code/cmd/crc` + ping/pong, конфиг-структура из CLI |
+| `examples/wire_metrics.cpp` | тот же заголовок + JSON-тело, конфиг из `--json @file` |
+| `examples/wire_format.hpp` | общий формат: заголовок 16 байт, CRC-32 IEEE, `put_frame/verify` |
 
 ```bash
 # echo-сервер и клиент к нему
@@ -183,6 +223,12 @@ if (j["type"].str() == "ping") out.push_json("{\"pong\":true}");
 # raw (нужен root или CAP_NET_RAW)
 sudo ./build/packet_cli --raw -h 127.0.0.1 -port 9999 -- examples/raw_udp.cpp
 sudo ./build/packet_cli recv --raw --raw-proto udp -h 127.0.0.1 -- examples/raw_udp.cpp
+
+# свой заголовок magic/code/cmd/crc: конфиг структурой, crc считает скрипт
+./build/packet_cli recv --udp -port 5008 -- examples/wire_echo.cpp
+./build/packet_cli -h localhost -port 5008 --udp -- examples/wire_echo.cpp code=7 note="hi" --reply
+./build/packet_cli -h 127.0.0.1 -port 5009 --udp -- examples/wire_metrics.cpp \
+                  --json '{"metric":"mem","samples":9}' --reply
 
 # предкомпилировать и потом грузить готовый .so
 ./build/packet_cli build --script examples/udp_echo.cpp --out udp_echo.so
