@@ -1,0 +1,234 @@
+# packet_cli
+
+CLI для отправки и приёма TCP / UDP / raw пакетов, где **сам пакет строится C++-кодом
+из `.cpp`-файла во время работы программы**. Скрипт компилируется двумя способами:
+
+* `--engine jit` — clang frontend внутри процесса → LLVM IR → ORC LLJIT, код исполняется
+  сразу, без объектных файлов и без линковки;
+* `--engine native` — `clang++ -shared -fPIC` во временный `.so`, затем `dlopen` + `dlsym`.
+
+Исходящий пакет собирает `payload()`, входящий обрабатывает `process_packet()` (то, что она
+положила в буфер, уходит обратно отправителю). Обе функции пишут в `pk::Buffer`, который
+умеет `push_8b/16b/32b/64b`, сырой указатель + размер, `vector`, `string` и JSON.
+Параметры скрипта передаются типизированными аргументами командной строки и доступны как
+`ctx->args` и `ctx->json`.
+
+```cpp
+#include "packet/script_api.hpp"
+
+extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) {
+  out.push_16b(0x4d4b).push("hello ").push(ctx->arg_str("name", "world")).push_8b(0);
+}
+
+extern "C" void process_packet(const pk::u8* data, pk::usize len, pk::Buffer& out,
+                               const pk::Ctx* ctx) {
+  out.push("echo:").push(data, len);   // вернётся отправителю
+}
+```
+
+```bash
+packet_cli recv --udp -port 5006 -- examples/udp_echo.cpp
+packet_cli -h localhost -port 5006 --udp -- examples/udp_echo.cpp name="bob" count=3 --reply
+```
+
+## Сборка
+
+Нужны `clang`, `llvm` (с `libclang-cpp`), `cmake ≥ 3.20`, `ninja`. Проверено на
+clang/LLVM 23.1.5.
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build
+./build/packet_cli --help
+```
+
+## Командная строка
+
+Всё, что стоит **после пути к скрипту**, — аргументы скрипта:
+
+```
+packet_cli [-h HOST] [-port PORT] [--udp|--tcp|--raw] [опции] -- SCRIPT.cpp arg1 arg2=...
+packet_cli send|recv|run|ir|build [опции] SCRIPT.cpp [arg]...
+```
+
+`--` можно не писать, если скрипт — просто первый свободный аргумент. Опции после `--`
+разбираются как обычно; флаг, стоящий сразу после `--`, принудительно считается
+позиционным (на случай скрипта с именем на дефис).
+
+Типы аргументов определяются по виду значения:
+
+| в командной строке | тип | как читать в скрипте |
+|---|---|---|
+| `verbose` | флаг (bool true) | `ctx->arg_bool("verbose")` |
+| `retry=true` / `retry=false` | bool | `ctx->arg_bool("retry")` |
+| `count=3` | int | `ctx->arg_int("count")` |
+| `ratio=0.5` | float | `ctx->json["ratio"].number()` |
+| `name="foo bar"` | string | `ctx->arg_str("name")` |
+| `cfg='{"a":1}'` | json | `ctx->json["cfg"]["a"].integer()` |
+
+Плюс всё это одним объектом лежит в `ctx->json` (`{"count":3,"name":"foo bar"}`), который
+разбирается на стороне скрипта классом `pk::Json`. `--json TEXT|@FILE` подменяет
+`ctx->json` целиком — удобно гонять один и тот же документ из файла.
+
+## Как работает JIT-путь
+
+1. `clang::driver::Driver` прогоняет обычную командную строку `clang++ ... -emit-llvm -c`
+   и отдаёт готовые cc1-аргументы — оттуда берутся triple, sysroot и системные
+   include-пути, поэтому `<cstdio>`, `<string>` и libstdc++ в скрипте работают.
+2. Эти аргументы уходят в `clang::CompilerInstance` + `EmitLLVMOnlyAction` — получается
+   `llvm::Module` в памяти процесса.
+3. Модуль отдаётся в `llvm::orc::LLJIT` с `DynamicLibrarySearchGenerator` (разрешает
+   `printf`, `snprintf`, `memcpy` в символы хоста). Дальше `lookup("payload")` и
+   `lookup("process_packet")`, вызов по указателю.
+
+Три вещи, на которых легко обжечься (все учтены в `src/engine.cpp`):
+
+* `EmitLLVMOnlyAction` должен работать с **вашим** `LLVMContext`, иначе `takeModule()`
+  вернёт модуль с уже уничтоженным контекстом;
+* LLJIT сам **не** вызывает статические инициализаторы JIT-модуля — CLI вычитывает
+  `llvm.global_ctors` и вызывает их вручную;
+* на системе с `#include <cstdio>` первый JIT-компил занимает ~0.5–1 с, поэтому `recv`
+  сначала открывает сокет и только потом компилирует скрипт — иначе пакеты, пришедшие во
+  время компиляции, терялись бы.
+
+## ABI скрипта
+
+`include/packet/script_api.hpp` — единственное, что нужно подключить. Всё `extern "C"`,
+длины — `pk::usize` (`uint64_t`), чтобы ABI не зависел от платформы.
+
+```cpp
+extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx);
+//   что положили в out — то и уйдёт; пустой буфер = ничего не отправлять
+
+extern "C" void process_packet(const pk::u8* data, pk::usize len,
+                               pk::Buffer& out, const pk::Ctx* ctx);
+//   необязательная: вызывается на каждый принятый пакет (и на ответ в send --reply).
+//   что положили в out — уйдёт обратно отправителю (в recv); пусто = молчим
+```
+
+`payload()` обязателен, `process_packet()` — нет.
+
+### `pk::Buffer`
+
+| метод | что делает |
+|---|---|
+| `push_8b / push_16b / push_24b / push_32b / push_64b` | целые, big endian (сеть) |
+| `push_16l / push_32l / push_64l` | целые, little endian |
+| `push(const void*, n)` | сырой указатель + размер |
+| `push_array(ptr, count)` | массив элементов (`count * sizeof(T)` байт) |
+| `push(std::vector<u8>)`, `push(std::vector<char>)` | вектор |
+| `push(std::string)`, `push(std::string_view)`, `push(const char*)` | строка |
+| `push_json(...)` | то же, что `push`, но по имени видно, что это JSON |
+| `fill(byte, n)`, `size()`, `empty()`, `clear()` | заливка, размер, очистка |
+
+Буфер живёт на стороне хоста: скрипт никогда не аллоцирует, только дописывает. Связь —
+через маленькую vtable (`pk::BufferVtbl`), поэтому один и тот же заголовок годится и для
+JIT-кода, и для `dlopen`-нутого `.so`, и для самого хоста.
+
+### `pk::Ctx`
+
+| поле | смысл |
+|---|---|
+| `host` | адрес из `-h/--host` |
+| `name` | значение `--name` (Host-заголовок, DNS-имя), иначе `host` |
+| `port` | порт из `-port` |
+| `seq` | номер итерации: растёт при `--repeat` и при каждом приёме |
+| `protocol` | 6 = TCP, 17 = UDP, 0 = raw/неизвестно |
+| `now_ns` | `CLOCK_MONOTONIC` на момент вызова |
+| `args`, `arg_count`, `arg()`, `arg_str/arg_int/arg_bool`, `has_arg()` | аргументы скрипта |
+| `json` | все аргументы одним JSON-объектом (или `--json`) |
+
+### `pk::Json`
+
+Мини-парсер без аллокаций до первого `str()`: `operator[]` по ключу и по индексу,
+`kind()`, `size()`, `str()`, `integer()`, `number()`, `boolean()`. Годится и для аргументов,
+и для JSON-пакетов:
+
+```cpp
+pk::Json j(reinterpret_cast<const char*>(data), len);
+if (j["type"].str() == "ping") out.push_json("{\"pong\":true}");
+```
+
+### Остальное в заголовке
+
+* `pk::Reader` — безопасный разбор (BE/LE, `bytes`, `skip`, `remaining`, `ok()`);
+* `pk::Writer` — запись в фиксированный буфер (`be16/be32/patch_be*`): удобно собрать
+  датаграмму на стеке и отдать одним `out.push(...)`;
+* `pk::ipv4_checksum`, `pk::transport_checksum`, `pk::checksum_add/fold`;
+* `build_ipv4_udp(...)` — готовая IPv4/UDP-датаграмма с обеими суммами.
+
+## Примеры
+
+| файл | что показывает |
+|---|---|
+| `examples/udp_echo.cpp` | `payload()` + `process_packet()` с ответом отправителю |
+| `examples/json_packet.cpp` | JSON из аргументов в пакет и разбор JSON-ответа |
+| `examples/dns_query.cpp` | сборка DNS-запроса по байтам, разбор A-записей в ответе |
+| `examples/tcp_http_get.cpp` | HTTP-запрос из `ctx->name`/`path`, разбор строк ответа |
+| `examples/raw_udp.cpp` | целая IPv4-датаграмма для `--raw` |
+
+```bash
+# echo-сервер и клиент к нему
+./build/packet_cli recv --udp -port 5006 -- examples/udp_echo.cpp
+./build/packet_cli -h 127.0.0.1 -port 5006 --udp -- examples/udp_echo.cpp name="bob" --reply
+
+# JSON: аргументы уходят документом, сервер отвечает JSON
+./build/packet_cli recv --udp -port 5007 -- examples/json_packet.cpp
+./build/packet_cli -h 127.0.0.1 -port 5007 --udp -- examples/json_packet.cpp name="bob" count=3 --reply
+
+# настоящий DNS и HTTP
+./build/packet_cli -h 1.1.1.1 -port 53 --udp -- examples/dns_query.cpp qname="example.com" --reply
+./build/packet_cli -h example.com -port 80 --tcp -- examples/tcp_http_get.cpp --reply
+
+# raw (нужен root или CAP_NET_RAW)
+sudo ./build/packet_cli --raw -h 127.0.0.1 -port 9999 -- examples/raw_udp.cpp
+sudo ./build/packet_cli recv --raw --raw-proto udp -h 127.0.0.1 -- examples/raw_udp.cpp
+
+# предкомпилировать и потом грузить готовый .so
+./build/packet_cli build --script examples/udp_echo.cpp --out udp_echo.so
+./build/packet_cli run --engine native -- udp_echo.so
+```
+
+## Опции
+
+| опция | смысл |
+|---|---|
+| `SCRIPT.cpp [arg]...` | позиционный скрипт и его аргументы |
+| `--script FILE` | то же, но флагом (для `send/recv/run/ir/build`) |
+| `-h, --host H` | адрес получателя / адрес bind для `recv` |
+| `-p, -port, --port P` | порт |
+| `--udp`, `--tcp`, `--raw` | транспорт (по умолчанию udp) |
+| `--name NAME` | подсказка скрипту: Host-заголовок, DNS-имя |
+| `--json TEXT\|@FILE` | подменить `ctx->json` |
+| `--listen` | `recv`: bind + accept (для tcp это режим по умолчанию) |
+| `--connect` | `recv/tcp`: подключиться и прочитать то, что пришлют |
+| `--reply` | `send`: дождаться ответа и отдать его `process_packet()` |
+| `--half-close` | `send/tcp`: `shutdown(SHUT_WR)` до чтения ответа |
+| `--no-reply` | `recv`: вызвать `process_packet()`, но ничего не отправлять |
+| `--count N`, `--timeout MS` | сколько принять и сколько ждать (0 = бесконечно) |
+| `--repeat N`, `--delay MS` | повторы отправки и пауза |
+| `--raw-proto tcp\|udp` | `recv --raw`: что захватывать |
+| `--engine jit\|native` | JIT через ORC (по умолчанию) или clang++ `-shared` + dlopen |
+| `-O0..-O3`, `-Os`, `-Oz` | оптимизация скрипта (по умолчанию `-O2`) |
+| `--cc-arg ARG`, `--include DIR` | дополнительные аргументы clang |
+| `--hex`, `--quiet`, `--out FILE`, `-v` | вывод и запись принятых байт в файл |
+
+## Нюансы, проверенные на практике
+
+* `--raw` требует root или `CAP_NET_RAW`; без них команда падает с внятным сообщением.
+* Полузакрытие TCP (`--half-close`) по умолчанию выключено: часть серверов и
+  балансировщиков считает `SHUT_WR` сразу после запроса обрывом клиента и отвечает
+  пустотой.
+* IPv4-адреса пробуются раньше IPv6: в средах, где IPv6-маршрут «есть, но чёрный»,
+  иначе получается вечный connect.
+* Ответ на `send --reply` проходит через `process_packet()`; обратно он не отправляется
+  (отвечать умеет только `recv`), об этом печатается пометка.
+* Скрипт и хост делят один процесс: `abort()` или необработанное исключение в скрипте
+  роняют CLI.
+
+## Тесты
+
+```bash
+bash tests/e2e.sh          # аргументы, JSON, udp/tcp, process_packet, ошибки
+bash tests/raw_netns.sh    # raw-режим в приватном network namespace (нужен unshare)
+```
