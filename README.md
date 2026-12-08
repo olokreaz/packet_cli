@@ -107,6 +107,33 @@ extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) {
 Один и тот же скрипт запускается и с флагами, и с JSON-файлом конфигурации, и вообще без
 аргументов.
 
+## Ваншот: отправить один пакет и слушать (`--follow`)
+
+`--follow` (он же `--watch`) отправляет пакет один раз и дальше только печатает всё, что
+приходит в ответ, — на том же сокете, без отдельного `recv`:
+
+```bash
+./build/packet_cli -h 127.0.0.1 -port 5009 --udp -- examples/xxd_probe.cpp text="PING" --follow
+```
+
+- останавливается после `--count N` пакетов или после `--timeout` мс тишины (по умолчанию
+  2000), либо когда TCP-пир закрыл соединение;
+- каждый пакет проходит тот же путь, что и в `recv`: сначала `process_packet()` скрипта,
+  затем встроенный разбор, `--hex` добавляет дамп;
+- для TCP поток читается кусками, для UDP — датаграммами.
+
+Для «просто напечатать пакет» в самом скрипте есть `pk::xxd` (offset, hex, ASCII — как
+`xxd`/`hexdump -C`):
+
+```cpp
+extern "C" void process_packet(const pk::u8* data, pk::usize len, pk::Buffer& out,
+                               const pk::Ctx* ctx) {
+  std::printf("  reply #%u, %llu bytes\n", ctx->seq, (unsigned long long)len);
+  pk::xxd(data, len);          // 00000000  57 52 49 54 ...  |WRIT...|
+  pk::xxd(data, len, 8);       // по 8 байт в строке
+}
+```
+
 ## Как работает JIT-путь
 
 1. `clang::driver::Driver` прогоняет обычную командную строку `clang++ ... -emit-llvm -c`
@@ -191,7 +218,8 @@ if (j["type"].str() == "ping") out.push_json("{\"pong\":true}");
 * `pk::Reader` — безопасный разбор (BE/LE, `bytes`, `skip`, `remaining`, `ok()`);
 * `pk::Writer` — запись в фиксированный буфер (`be16/be32/patch_be*`): удобно собрать
   датаграмму на стеке и отдать одним `out.push(...)`;
-* `pk::ipv4_checksum`, `pk::transport_checksum`, `pk::checksum_add/fold`;
+| `pk::xxd(data, len, width)` | печать пакета как `xxd`: offset, hex, ASCII (из `process_packet`) |
+| `pk::ipv4_checksum`, `pk::transport_checksum`, `pk::checksum_add/fold`;
 * `build_ipv4_udp(...)` — готовая IPv4/UDP-датаграмма с обеими суммами.
 
 ## Примеры
@@ -206,6 +234,7 @@ if (j["type"].str() == "ping") out.push_json("{\"pong\":true}");
 | `examples/wire_echo.cpp` | заголовок `magic/code/cmd/crc` + ping/pong, конфиг-структура из CLI |
 | `examples/wire_metrics.cpp` | тот же заголовок + JSON-тело, конфиг из `--json @file` |
 | `examples/wire_format.hpp` | общий формат: заголовок 16 байт, CRC-32 IEEE, `put_frame/verify` |
+| `examples/xxd_probe.cpp` | ваншот: отправил пакет и печатает ответы через `pk::xxd` |
 
 ```bash
 # echo-сервер и клиент к нему
@@ -249,6 +278,7 @@ sudo ./build/packet_cli recv --raw --raw-proto udp -h 127.0.0.1 -- examples/raw_
 | `--listen` | `recv`: bind + accept (для tcp это режим по умолчанию) |
 | `--connect` | `recv/tcp`: подключиться и прочитать то, что пришлют |
 | `--reply` | `send`: дождаться ответа и отдать его `process_packet()` |
+| `--follow`, `--watch` | `send`: отправить один раз и печатать все приходящие пакеты |
 | `--half-close` | `send/tcp`: `shutdown(SHUT_WR)` до чтения ответа |
 | `--no-reply` | `recv`: вызвать `process_packet()`, но ничего не отправлять |
 | `--count N`, `--timeout MS` | сколько принять и сколько ждать (0 = бесконечно) |

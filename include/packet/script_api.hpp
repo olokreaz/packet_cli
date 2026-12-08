@@ -635,6 +635,44 @@ private:
   Kind kind_ = Invalid;
 };
 
+// ------------------------------------------------------------------ dumps ---
+// xxd-style dump straight to stdout, for process_packet():
+//
+//   extern "C" void process_packet(const pk::u8* data, pk::usize len, ...) {
+//     pk::xxd(data, len);          // 00000000  57 52 49 54 ...  |WRIT...|
+//   }
+inline void xxd(const void* data, usize len, usize width = 16) {
+  if (!data) return;
+  if (width == 0 || width > 32) width = 16;
+  static const char kHex[] = "0123456789abcdef";
+  const auto* p = static_cast<const u8*>(data);
+  char hex[3 * 32 + 8];
+  char ascii[40];
+
+  for (usize off = 0; off < len; off += width) {
+    usize h = 0;
+    usize a = 0;
+    for (usize i = 0; i < width; ++i) {
+      if (off + i < len) {
+        const u8 b = p[off + i];
+        hex[h++] = kHex[b >> 4];
+        hex[h++] = kHex[b & 0x0f];
+        ascii[a++] = (b >= 0x20 && b < 0x7f) ? char(b) : '.';
+      } else {
+        hex[h++] = ' ';
+        hex[h++] = ' ';
+      }
+      hex[h++] = ' ';
+      if (i + 1 == width / 2) hex[h++] = ' ';
+    }
+    hex[h] = 0;
+    ascii[a] = 0;
+    std::printf("%08llx  %-*s |%s|\n", static_cast<unsigned long long>(off), static_cast<int>(h),
+                hex, ascii);
+  }
+  std::fflush(stdout);
+}
+
 // ------------------------------------------------------- typed struct config --
 // A script declares its configuration as a plain struct with defaults, then lets
 // the program fill it from the command line (or from ctx->json):

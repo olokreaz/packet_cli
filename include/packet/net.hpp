@@ -34,13 +34,25 @@ struct RxPacket {
 // Returns the bytes to send back to the sender; empty means "no reply".
 using RxCallback = std::function<std::vector<std::uint8_t>(const RxPacket&)>;
 
+// Receive-after-send: keep the socket open and hand every packet that arrives
+// to on_packet. Stops after `count` packets (0 = until idle) or when the peer
+// closes. This is the "send one packet and just listen" mode.
+struct FollowSink {
+  int count = 0;
+  int idle_timeout_ms = 2000;
+  std::function<void(const std::vector<std::uint8_t>&)> on_packet;
+};
+
 // Sends `payload` as the packet body. For TCP the payload is written and —
 // when `reply` is non-null — everything the peer sends back until EOF or the
 // reply timeout is collected. `half_close` shuts the write side down first;
 // plenty of servers treat that as a client abort, so it is off by default.
+// When `follow` is given, `reply` is ignored: every incoming packet goes to the
+// sink instead, and the read loop stays open.
 bool send_packet(Proto proto, const Endpoint& to, const std::vector<std::uint8_t>& payload,
                  std::vector<std::uint8_t>* reply, int reply_timeout_ms, bool half_close,
-                 std::string& err, std::string* used_addr = nullptr);
+                 std::string& err, std::string* used_addr = nullptr,
+                 FollowSink* follow = nullptr);
 
 struct RecvSpec {
   Proto proto = Proto::Udp;

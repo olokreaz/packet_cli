@@ -39,6 +39,9 @@ struct Options {
   int raw_ip_proto = 6;
 
   bool wait_reply = false;
+  bool follow = false;       // send once, then keep printing what comes back
+  bool count_set = false;
+  int follow_count = 0;      // 0 = until the peer goes quiet
   bool half_close = false;
   bool no_reply = false;
   bool hex = false;
@@ -88,6 +91,9 @@ void print_usage() {
       "  --listen              recv: bind and accept (default for tcp)\n"
       "  --connect             recv/tcp: connect to the peer and read what it sends\n"
       "  --reply               send: wait for the reply and print it\n"
+      "  --follow, --watch     send once, then keep printing every packet that\n"
+      "                        arrives (stops after --count packets or --timeout ms\n"
+      "                        of silence)\n"
       "  --half-close          send/tcp: shutdown(SHUT_WR) before reading the reply\n"
       "  --no-reply            recv: run process_packet but send nothing back\n"
       "  --count N             recv: stop after N packets, 0 = forever (default 1)\n"
@@ -280,8 +286,10 @@ struct Session {
   Options o;
   ScriptArgs args;
   std::unique_ptr<pk::Script> script;
-  DynBuf buf;
+  DynBuf buf;   // what payload() builds (and what gets sent)
+  DynBuf rbuf;  // what process_packet() writes for a received packet
   pk::Buffer out{&buf, &kBufVtbl};
+  pk::Buffer rout{&rbuf, &kBufVtbl};
 
   pk::Ctx ctx(std::uint32_t seq, std::uint32_t proto) const {
     pk::Ctx c{};
@@ -336,10 +344,29 @@ std::string clock_stamp() {
   return buf;
 }
 
-std::string rx_text(const pk::RxPacket& pkt) {
-  std::string text = pk::dissect(pkt.data.data(), pkt.data.size());
-  if (text.empty()) text = "payload: " + pk::preview(pkt.data.data(), pkt.data.size(), 96);
+std::string rx_text(const pk::u8* data, std::size_t len, bool trusted_ip = false) {
+  std::string text = pk::dissect(data, len, trusted_ip);
+  if (text.empty()) text = "payload: " + pk::preview(data, len, 96);
   return text;
+}
+
+// One incoming packet: the script's process_packet() first, then the built-in
+// view, then --hex. Used by the follow loop and by recv.
+void show_packet(Session& s, const pk::u8* data, std::size_t len, const std::string& from,
+                 std::uint32_t seq, std::uint32_t proto, bool discard_note) {
+  if (s.o.quiet) return;
+  std::printf("[%s] #%u %zu bytes from %s\n", clock_stamp().c_str(), seq, len, from.c_str());
+  if (s.script && s.script->has_process()) {
+    pk::Ctx rctx = s.ctx(seq, proto);
+    s.rbuf.v.clear();
+    s.script->process()(data, len, s.rout, &rctx);
+    if (discard_note && !s.rbuf.v.empty())
+      std::printf("  (process_packet wrote %zu bytes; only recv sends replies)\n", s.rbuf.v.size());
+  }
+  // raw captures carry a real IP datagram; sockets hand over bare payload
+  std::printf("%s\n", rx_text(data, len, proto == 0).c_str());
+  if (s.o.hex) std::fputs(pk::hexdump(data, len).c_str(), stdout);
+  std::fflush(stdout);
 }
 
 // ------------------------------------------------------------------ verbs ---
@@ -374,19 +401,43 @@ int cmd_send(Session& s) {
       continue;
     }
 
+    const bool following = s.o.follow && s.o.proto != pk::Proto::Raw;
+    if (s.o.follow && !following && !s.o.quiet)
+      std::puts("note: --follow is not supported for raw sends, ignored");
+
+    // Follow mode: every packet that arrives goes through the same pipeline as
+    // recv — the script's process_packet() plus the built-in view.
+    std::uint32_t rx_seq = 0;
+    pk::FollowSink sink;
+    sink.count = s.o.follow_count;
+    sink.idle_timeout_ms = s.o.timeout_ms;
+    sink.on_packet = [&](const std::vector<pk::u8>& data) {
+      ++rx_seq;
+      show_packet(s, data.data(), data.size(), s.o.peer.text(), rx_seq, ctx.protocol, true);
+    };
+
+    // In follow mode the send line has to come first: the call below does not
+    // return until the peer goes quiet.
+    if (!s.o.quiet && following) {
+      std::printf("#%d %zu bytes -> %s (%s), following...\n", i + 1, s.buf.v.size(),
+                  s.o.peer.text().c_str(), pk::proto_name(s.o.proto));
+      std::fflush(stdout);
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<pk::u8> reply;
     std::string used;
     std::string err;
     const bool ok = pk::send_packet(s.o.proto, s.o.peer, s.buf.v,
-                                    s.o.wait_reply ? &reply : nullptr, s.o.timeout_ms,
-                                    s.o.half_close, err, &used);
+                                    (s.o.wait_reply && !following) ? &reply : nullptr,
+                                    s.o.timeout_ms, s.o.half_close, err, &used,
+                                    following ? &sink : nullptr);
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
     if (!ok) return fail(err);
 
-    if (!s.o.quiet) {
+    if (!s.o.quiet && !following) {
       const std::string where =
           (used.empty() || used == s.o.peer.text()) ? s.o.peer.text() : used + " via " + s.o.peer.text();
       std::printf("#%d %zu bytes -> %s (%s) in %lld us\n", i + 1, s.buf.v.size(), where.c_str(),
@@ -394,24 +445,11 @@ int cmd_send(Session& s) {
       if (s.o.hex) std::fputs(pk::hexdump(s.buf.v.data(), s.buf.v.size()).c_str(), stdout);
     }
 
-    if (s.o.wait_reply) {
+    if (s.o.wait_reply && !following) {
       if (reply.empty()) {
         if (!s.o.quiet) std::puts("no reply");
       } else {
-        std::printf("reply %zu bytes\n", reply.size());
-        pk::RxPacket pkt;
-        pkt.data = std::move(reply);
-        if (s.script->has_process()) {
-          // The reply is a received packet too, so the script gets to look at it.
-          pk::Ctx rctx = s.ctx(ctx.seq, ctx.protocol);
-          s.buf.v.clear();
-          s.script->process()(pkt.data.data(), pkt.data.size(), s.out, &rctx);
-          if (!s.buf.v.empty())
-            std::printf("  (process_packet wrote %zu bytes; only recv sends replies)\n",
-                        s.buf.v.size());
-        }
-        std::printf("%s\n", rx_text(pkt).c_str());
-        if (s.o.hex) std::fputs(pk::hexdump(pkt.data.data(), pkt.data.size()).c_str(), stdout);
+        show_packet(s, reply.data(), reply.size(), s.o.peer.text(), ctx.seq, ctx.protocol, true);
       }
     }
 
@@ -456,24 +494,16 @@ int cmd_recv(Session& s, pk::RecvSocket& sock) {
   const bool ok = sock.run(
       [&](const pk::RxPacket& pkt) -> std::vector<pk::u8> {
         ++seq;
-        pk::Ctx ctx = s.ctx(seq, static_cast<std::uint32_t>(pk::proto_number(s.o.proto)));
-        if (!s.o.quiet) {
-          std::printf("[%s] #%u %zu bytes from %s\n", clock_stamp().c_str(), seq, pkt.data.size(),
-                      pkt.from.c_str());
-          std::printf("%s\n", rx_text(pkt).c_str());
-          if (s.o.hex) std::fputs(pk::hexdump(pkt.data.data(), pkt.data.size()).c_str(), stdout);
-        }
+        show_packet(s, pkt.data.data(), pkt.data.size(), pkt.from, seq,
+                    static_cast<std::uint32_t>(pk::proto_number(s.o.proto)), false);
         if (out) std::fwrite(pkt.data.data(), 1, pkt.data.size(), out);
 
-        if (!process) return {};
-        s.buf.v.clear();
-        s.script->process()(pkt.data.data(), pkt.data.size(), s.out, &ctx);
-        if (s.buf.v.empty() || s.o.no_reply) return {};
+        if (!process || s.rbuf.v.empty() || s.o.no_reply) return {};
         if (!s.o.quiet) {
-          std::printf("-> reply %zu bytes\n", s.buf.v.size());
-          if (s.o.hex) std::fputs(pk::hexdump(s.buf.v.data(), s.buf.v.size()).c_str(), stdout);
+          std::printf("-> reply %zu bytes\n", s.rbuf.v.size());
+          if (s.o.hex) std::fputs(pk::hexdump(s.rbuf.v.data(), s.rbuf.v.size()).c_str(), stdout);
         }
-        return s.buf.v;  // copy: the buffer is reused for the next packet
+        return s.rbuf.v;  // copy: the buffer is reused for the next packet
       },
       err);
 
@@ -604,6 +634,7 @@ int main(int argc, char** argv) {
     } else if (a == "--count") {
       if (!need("--count")) return 2;
       o.count = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
+      o.count_set = true;
     } else if (a == "--timeout") {
       if (!need("--timeout")) return 2;
       o.timeout_ms = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
@@ -619,6 +650,8 @@ int main(int argc, char** argv) {
       o.connect_mode = true;
     } else if (a == "--reply") {
       o.wait_reply = true;
+    } else if (a == "--follow" || a == "--watch") {
+      o.follow = true;
     } else if (a == "--half-close") {
       o.half_close = true;
     } else if (a == "--no-reply") {
@@ -639,6 +672,9 @@ int main(int argc, char** argv) {
   std::size_t pos = 0;
   if (o.script.empty() && pos < positional.size()) o.script = positional[pos++];
   for (; pos < positional.size(); ++pos) o.script_args.push_back(positional[pos]);
+
+  // --follow listens until the peer goes quiet unless --count was given.
+  o.follow_count = (o.follow && !o.count_set) ? 0 : o.count;
 
   if (o.script.empty() && o.command != "recv")
     return fail("a script is required: packet_cli [options] -- SCRIPT.cpp");

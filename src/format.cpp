@@ -155,7 +155,7 @@ std::string preview(const std::uint8_t* data, std::size_t len, std::size_t max) 
   return out;
 }
 
-std::string dissect(const std::uint8_t* data, std::size_t len) {
+std::string dissect(const std::uint8_t* data, std::size_t len, bool trusted_ip) {
   if (!data || len == 0) return "";
   std::string out;
   char line[512];
@@ -172,12 +172,20 @@ std::string dissect(const std::uint8_t* data, std::size_t len) {
       out += line;
       out += '\n';
       r.skip(14);
+      trusted_ip = true;  // a real ethertype: this is a capture, offload included
     }
   }
 
   if (r.remaining() >= 20 && (r.cursor()[0] >> 4) == 4) {
     const std::uint8_t ihl = std::uint8_t((r.cursor()[0] & 0x0f) * 4);
     if (ihl < 20 || !r.have(ihl)) return out;
+    if (!trusted_ip) {
+      // text that happens to start with '4' / 'H' must not become a header
+      const std::uint8_t* ip = r.cursor();
+      const std::uint16_t tot = std::uint16_t((ip[2] << 8) | ip[3]);
+      const bool sane_len = tot >= ihl && tot <= r.remaining();
+      if (!sane_len || ipv4_checksum(ip, ihl) != 0) return out;
+    }
     const std::uint8_t* ip = r.cursor();
     const std::uint16_t tot = std::uint16_t((ip[2] << 8) | ip[3]);
     const std::uint8_t proto = ip[9];
@@ -204,6 +212,14 @@ std::string dissect(const std::uint8_t* data, std::size_t len) {
   if (r.remaining() >= 40 && (r.cursor()[0] >> 4) == 6) {
     const std::uint8_t* ip = r.cursor();
     std::uint8_t next = ip[6];
+    if (!trusted_ip) {
+      // 'f', 'g', '&' ... all have version nibble 6: demand exact lengths and a
+      // known next-header before calling it IPv6
+      const std::uint16_t plen = std::uint16_t((ip[4] << 8) | ip[5]);
+      const bool known_next = next == 0 || next == 6 || next == 17 || next == 43 ||
+                              next == 44 || next == 58 || next == 60;
+      if (plen != r.remaining() - 40 || !known_next) return out;
+    }
     std::snprintf(line, sizeof line, "IPv6 %s -> %s  next=%s(%u) hop=%u plen=%u",
                   join6(ip + 8).c_str(), join6(ip + 24).c_str(), proto_label(next), next, ip[7],
                   (unsigned)((ip[4] << 8) | ip[5]));

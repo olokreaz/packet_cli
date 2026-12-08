@@ -136,6 +136,28 @@ check "server logged the rejection" \
       "$(grep -q 'rejected (magic or crc)' "$TMP/w_bad.txt" && echo 0 || echo 1)"
 check "nothing was sent back" "$(grep -q 'no reply' "$TMP/w_bad_cli.txt" && echo 0 || echo 1)"
 
+echo "5d. --follow: send one packet, then keep listening"
+python3 - <<'PY' &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 19313)); s.settimeout(6)
+data, addr = s.recvfrom(65535)
+for body in (b"pong", b"second answer II"):
+    s.sendto(body, addr)
+s.close()
+PY
+PIDS+=($!)
+sleep 0.5
+$BIN -h 127.0.0.1 -port 19313 --udp -- examples/xxd_probe.cpp text="HELLO" \
+     --follow --count 2 --timeout 1500 > "$TMP/follow.txt" 2>&1
+wait "${PIDS[-1]}" 2>/dev/null
+check "every answer was printed" \
+      "$(grep -q 'second answer II' "$TMP/follow.txt" && echo 0 || echo 1)"
+check "pk::xxd printed the dump" \
+      "$(grep -q '^00000000  70 6f 6e 67' "$TMP/follow.txt" && echo 0 || echo 1)"
+check "text is not mistaken for an IPv4 header" \
+      "$(grep -q 'IPv4' "$TMP/follow.txt" && echo 1 || echo 0)"
+
 echo "6. tcp send + reply"
 python3 - <<'PY' &
 import socket

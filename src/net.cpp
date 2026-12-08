@@ -213,7 +213,7 @@ bool parse_proto(const std::string& s, Proto& out) {
 
 bool send_packet(Proto proto, const Endpoint& to, const std::vector<std::uint8_t>& payload,
                  std::vector<std::uint8_t>* reply, int reply_timeout_ms, bool half_close,
-                 std::string& err, std::string* used_addr) {
+                 std::string& err, std::string* used_addr, FollowSink* follow) {
   const int timeout_ms = reply_timeout_ms > 0 ? reply_timeout_ms : 2000;
 
   if (used_addr) used_addr->clear();
@@ -276,15 +276,41 @@ bool send_packet(Proto proto, const Endpoint& to, const std::vector<std::uint8_t
     if (proto == Proto::Tcp) {
       ok = write_all(fd, payload.data(), payload.size(), last_err);
       if (ok && half_close) ::shutdown(fd, SHUT_WR);
-      if (ok && reply) ok = read_reply(fd, timeout_ms, *reply, last_err);
+      if (ok && reply && !follow) ok = read_reply(fd, timeout_ms, *reply, last_err);
     } else {
       if (::send(fd, payload.data(), payload.size(), MSG_NOSIGNAL) < 0) {
         last_err = sys_err("send");
         ok = false;
-      } else if (reply && wait_fd(fd, timeout_ms, POLLIN) > 0) {
+      } else if (reply && !follow && wait_fd(fd, timeout_ms, POLLIN) > 0) {
         std::uint8_t buf[65535];
         ssize_t r = ::recv(fd, buf, sizeof buf, 0);
         if (r > 0) reply->assign(buf, buf + r);
+      }
+    }
+
+    // One packet out, then keep listening on the same socket.
+    if (ok && follow) {
+      std::uint8_t buf[65536];
+      int got = 0;
+      for (;;) {
+        if (follow->count > 0 && got >= follow->count) break;
+        const int ready = wait_fd(fd, follow->idle_timeout_ms, POLLIN);
+        if (ready < 0) {
+          last_err = sys_err("poll");
+          ok = false;
+          break;
+        }
+        if (ready == 0) break;  // silent peer: we are done following
+        const ssize_t r = ::recv(fd, buf, sizeof buf, 0);
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          last_err = sys_err("recv");
+          ok = false;
+          break;
+        }
+        if (r == 0) break;  // orderly shutdown on a stream socket
+        ++got;
+        follow->on_packet(std::vector<std::uint8_t>(buf, buf + r));
       }
     }
     ::close(fd);
