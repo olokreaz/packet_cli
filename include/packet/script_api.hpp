@@ -19,8 +19,19 @@
 //   packet_cli -h localhost -port 5006 --udp -- file.cpp retry count=3 name="foo"
 //
 // and reach the script as ctx->arg*/ctx->json (pk::Arg, pk::Json).
+//
+// In C++20 the same declarations are available as a module — `import pk;`
+// instead of this #include (packet_cli detects it and precompiles pk.cppm into
+// its cache). Macros cannot cross a module boundary, so a module script writes
+// pk::field("name", name) where a header script writes PKF(name).
 #pragma once
 
+// Included as a header, a script gets the standard headers it needs. Building
+// the C++20 module interface (packet/pk.cppm) includes this file *inside the
+// module purview* instead, where pulling in <...> would attach std to the
+// module and break every importer — so the module file includes them in the
+// global module fragment first and defines PK_API_IN_MODULE_PURVIEW here.
+#ifndef PK_API_IN_MODULE_PURVIEW
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +42,7 @@
 #include <string_view>
 #include <type_traits>
 #include <vector>
+#endif
 
 namespace pk {
 

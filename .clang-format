@@ -1,0 +1,6 @@
+# Matches the style the sources are already written in (LLVM, 100 columns).
+#   clang-format -i src/*.cpp include/packet/*.hpp examples/*.cpp
+BasedOnStyle: LLVM
+ColumnLimit: 100
+IndentWidth: 2
+SortIncludes: CaseSensitive

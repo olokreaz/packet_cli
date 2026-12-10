@@ -90,14 +90,14 @@ void set_socket_timeouts(int fd, int ms) {
 }
 
 // Waits until fd is readable (POLLIN) or writable (POLLOUT).
-// 1 = ready, 0 = timeout, -1 = error.
+// 1 = ready, 0 = timeout, -1 = error. `ms` <= 0 waits forever.
 int wait_fd(int fd, int ms, short events) {
   pollfd p{};
   p.fd = fd;
   p.events = events;
   int rc;
   do {
-    rc = ::poll(&p, 1, ms);
+    rc = ::poll(&p, 1, ms > 0 ? ms : -1);
   } while (rc < 0 && errno == EINTR);
   if (rc < 0) return -1;
   return rc == 0 ? 0 : 1;
@@ -213,8 +213,9 @@ bool parse_proto(const std::string& s, Proto& out) {
 
 bool send_packet(Proto proto, const Endpoint& to, const std::vector<std::uint8_t>& payload,
                  std::vector<std::uint8_t>* reply, int reply_timeout_ms, bool half_close,
-                 std::string& err, std::string* used_addr, FollowSink* follow) {
-  const int timeout_ms = reply_timeout_ms > 0 ? reply_timeout_ms : 2000;
+                 std::string& err, std::string* used_addr, FollowSink* follow,
+                 const Endpoint* bind_from) {
+  const int timeout_ms = reply_timeout_ms < 0 ? 2000 : reply_timeout_ms;
 
   if (used_addr) used_addr->clear();
 
@@ -264,6 +265,27 @@ bool send_packet(Proto proto, const Endpoint& to, const std::vector<std::uint8_t
     if (proto == Proto::Tcp) {
       int one = 1;
       ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    } else {
+      // Without this, `-h 255.255.255.255` fails with a bare EACCES.
+      int one = 1;
+      ::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+    }
+
+    if (bind_from) {
+      std::vector<Addr> local_addrs;
+      std::string berr;
+      if (!resolve_all(*bind_from, proto == Proto::Tcp ? SOCK_STREAM : SOCK_DGRAM,
+                       /*passive=*/true, local_addrs, berr)) {
+        err = berr;
+        ::close(fd);
+        return false;
+      }
+      const Addr& from = local_addrs.front();
+      if (::bind(fd, reinterpret_cast<const sockaddr*>(&from.sa), from.len) != 0) {
+        err = sys_err("bind " + bind_from->text());
+        ::close(fd);
+        return false;
+      }
     }
 
     if (!connect_timeout(fd, reinterpret_cast<const sockaddr*>(&dst.sa), dst.len, timeout_ms,
@@ -352,6 +374,7 @@ bool RecvSocket::open(const RecvSpec& spec, std::string& err) {
   if (tcp || udp) {
     int one = 1;
     ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (udp) ::setsockopt(fd_, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
   }
 
   if (tcp) {
@@ -385,7 +408,8 @@ bool RecvSocket::open(const RecvSpec& spec, std::string& err) {
   return true;
 }
 
-bool RecvSocket::run(const RxCallback& on_packet, std::string& err) {
+bool RecvSocket::run(const RxCallback& on_packet, std::string& err, bool* idle) {
+  if (idle) *idle = false;
   if (fd_ < 0) {
     err = "socket is not open";
     return false;
@@ -435,8 +459,8 @@ bool RecvSocket::run(const RxCallback& on_packet, std::string& err) {
         break;
       }
       if (ready == 0) {
-        err = "timeout waiting for a connection";
-        ok = false;
+        // Nothing connected within the idle timeout: a normal end, not an error.
+        if (idle) *idle = true;
         break;
       }
 
@@ -469,8 +493,7 @@ bool RecvSocket::run(const RxCallback& on_packet, std::string& err) {
       break;
     }
     if (ready == 0) {
-      err = "timeout waiting for a packet";
-      ok = false;
+      if (idle) *idle = true;
       break;
     }
 

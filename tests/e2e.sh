@@ -226,6 +226,101 @@ echo "10. clang ir command"
 $BIN ir --script examples/udp_echo.cpp 2>/dev/null | grep -q 'define.*@payload'
 check "ir emits payload()" $?
 
+echo "11. compiled-script cache"
+export PK_CACHE_DIR="$TMP/cache"
+cp examples/udp_echo.cpp "$TMP/cached.cpp"
+$BIN run -v -- "$TMP/cached.cpp" > "$TMP/c1.txt" 2>&1
+$BIN run -v -- "$TMP/cached.cpp" > "$TMP/c2.txt" 2>&1
+check "first run compiles" "$(grep -q 'cache 0/1' "$TMP/c1.txt" && echo 0 || echo 1)"
+check "same source is a cache hit" "$(grep -q 'cache 1/1' "$TMP/c2.txt" && echo 0 || echo 1)"
+printf '\n// one more byte of source\n' >> "$TMP/cached.cpp"
+$BIN run -v -- "$TMP/cached.cpp" > "$TMP/c3.txt" 2>&1
+check "edited source recompiles" "$(grep -q 'cache 0/1' "$TMP/c3.txt" && echo 0 || echo 1)"
+touch "$TMP/cached.cpp"
+$BIN run -v -- "$TMP/cached.cpp" > "$TMP/c4.txt" 2>&1
+check "touch alone stays cached" "$(grep -q 'cache 1/1' "$TMP/c4.txt" && echo 0 || echo 1)"
+$BIN run -v -O0 -- "$TMP/cached.cpp" > "$TMP/c5.txt" 2>&1
+check "-O0 has its own entry" "$(grep -q 'cache 0/1' "$TMP/c5.txt" && echo 0 || echo 1)"
+$BIN run -v --no-cache -- "$TMP/cached.cpp" > "$TMP/c6.txt" 2>&1
+check "--no-cache always compiles" "$(grep -q 'cache off' "$TMP/c6.txt" && echo 0 || echo 1)"
+
+echo "12. payload without a script"
+$BIN run --payload "abc" > "$TMP/p1.txt" 2>&1
+check "--payload sends the text" "$(grep -q '61 62 63' "$TMP/p1.txt" && echo 0 || echo 1)"
+$BIN run --payload-hex "de ad 0xbe 0xef" > "$TMP/p2.txt" 2>&1
+check "--payload-hex sends bytes" "$(grep -q 'de ad be ef' "$TMP/p2.txt" && echo 0 || echo 1)"
+printf 'from-file' > "$TMP/body.bin"
+$BIN run --payload "@$TMP/body.bin" > "$TMP/p3.txt" 2>&1
+check "--payload @FILE reads the file" "$(grep -q '66 72 6f 6d' "$TMP/p3.txt" && echo 0 || echo 1)"
+printf 'from-stdin' | $BIN run --payload - > "$TMP/p4.txt" 2>&1
+check "--payload - reads stdin" "$(grep -q '66 72 6f 6d' "$TMP/p4.txt" && echo 0 || echo 1)"
+$BIN run --expr 'out.push_16b(0x4d4b).push("expr")' > "$TMP/p5.txt" 2>&1
+check "--expr compiles a one-liner" \
+      "$(grep -q '4d 4b 65 78 70 72' "$TMP/p5.txt" && echo 0 || echo 1)"
+
+echo "13. --stats and idle exit codes"
+$BIN -h 127.0.0.1 -port 19320 --udp --payload "x" --stats > "$TMP/stats.txt" 2>&1
+check "--stats prints a summary" "$(grep -q 'stats: tx 1 packets/1 bytes' "$TMP/stats.txt" && echo 0 || echo 1)"
+$BIN recv --udp -port 19321 --timeout 300 > "$TMP/idle.txt" 2>&1
+check "idle recv exits 0" $?
+check "idle recv says so" "$(grep -q 'idle for 300 ms, 0 packet' "$TMP/idle.txt" && echo 0 || echo 1)"
+timeout 2 $BIN recv --udp -port 19322 --timeout 0 --count 0 >/dev/null 2>&1
+check "--timeout 0 waits forever" "$([ $? -eq 124 ] && echo 0 || echo 1)"
+
+echo '14. C++20 module (import pk;)'
+$BIN run -v -- examples/module_echo.cpp > "$TMP/mod.txt" 2>&1
+check "module script compiles and runs" "$(grep -q '4d 4b 6d 6f 64 75 6c 65' "$TMP/mod.txt" && echo 0 || echo 1)"
+check "engine reports the module" "$(grep -q 'import pk' "$TMP/mod.txt" && echo 0 || echo 1)"
+$BIN run -v -- examples/module_echo.cpp > "$TMP/mod2.txt" 2>&1
+check "module script is cached" "$(grep -q 'cache 1/1' "$TMP/mod2.txt" && echo 0 || echo 1)"
+$BIN build --script examples/module_echo.cpp --out "$TMP/module_echo.so" >/dev/null 2>&1
+$BIN run --engine native -- "$TMP/module_echo.so" > "$TMP/mod_so.txt" 2>&1
+check "module builds into a .so too" "$(grep -q '4d 4b 6d 6f 64 75 6c 65' "$TMP/mod_so.txt" && echo 0 || echo 1)"
+
+echo "15. a script split across two translation units"
+$BIN run -- examples/split_main.cpp --with examples/split_helpers.cpp > "$TMP/split.txt" 2>&1
+check "both units are linked" "$(grep -q 'SP..split' "$TMP/split.txt" && echo 0 || echo 1)"
+
+echo "16. udp payload/send flags"
+python3 - <<'PY' > "$TMP/p_srv.txt" 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 19323)); s.settimeout(8)
+data, addr = s.recvfrom(65535)
+print("got:", data.decode())
+s.sendto(b"ACK", addr)
+PY
+PIDS+=($!)
+sleep 0.4
+$BIN -h 127.0.0.1 -port 19323 --udp --payload "raw text" --reply --stats > "$TMP/p_send.txt" 2>&1
+wait "${PIDS[-1]}" 2>/dev/null
+check "--payload reaches the peer" "$(grep -q 'got: raw text' "$TMP/p_srv.txt" && echo 0 || echo 1)"
+check "reply counted in --stats" "$(grep -q 'rx 1 packets/3 bytes' "$TMP/p_send.txt" && echo 0 || echo 1)"
+
+echo "17. --watch-script reloads on edit, keeps serving on a broken edit"
+cat > "$TMP/live.cpp" <<'CPP'
+#include "packet/script_api.hpp"
+extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) { out.push("PROBE"); }
+extern "C" void process_packet(const pk::u8* d, pk::usize n, pk::Buffer& out, const pk::Ctx* ctx) {
+  out.push("reply-v1:");
+}
+CPP
+$BIN recv --udp -port 19324 --count 0 --timeout 4000 --watch-script -- "$TMP/live.cpp" \
+     > "$TMP/live_srv.txt" 2>&1 &
+PIDS+=($!)
+sleep 1.2
+$BIN -h 127.0.0.1 -port 19324 --udp --payload ping --reply --timeout 1500 > "$TMP/live1.txt" 2>&1
+sed -i 's/reply-v1/reply-v2/' "$TMP/live.cpp"
+$BIN -h 127.0.0.1 -port 19324 --udp --payload ping --reply --timeout 1500 > "$TMP/live2.txt" 2>&1
+printf '\nbroken tokens here\n' >> "$TMP/live.cpp"
+$BIN -h 127.0.0.1 -port 19324 --udp --payload ping --reply --timeout 1500 > "$TMP/live3.txt" 2>&1
+wait "${PIDS[-1]}" 2>/dev/null
+check "first reply came from v1" "$(grep -q 'reply-v1' "$TMP/live1.txt" && echo 0 || echo 1)"
+check "edit was picked up (v2)" "$(grep -q 'reply-v2' "$TMP/live2.txt" && echo 0 || echo 1)"
+check "broken edit kept the old code alive" "$(grep -q 'reply-v2' "$TMP/live3.txt" && echo 0 || echo 1)"
+check "reload failure was reported" \
+      "$(grep -q 'reload failed, still running the old script' "$TMP/live_srv.txt" && echo 0 || echo 1)"
+
 echo
 if [ "$fail" -eq 0 ]; then echo "all checks passed"; else echo "SOME CHECKS FAILED"; fi
 exit "$fail"

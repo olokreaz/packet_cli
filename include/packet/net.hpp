@@ -47,19 +47,20 @@ struct FollowSink {
 // when `reply` is non-null — everything the peer sends back until EOF or the
 // reply timeout is collected. `half_close` shuts the write side down first;
 // plenty of servers treat that as a client abort, so it is off by default.
+// `bind_from` (when non-null) is the local source address to bind to first.
 // When `follow` is given, `reply` is ignored: every incoming packet goes to the
 // sink instead, and the read loop stays open.
 bool send_packet(Proto proto, const Endpoint& to, const std::vector<std::uint8_t>& payload,
                  std::vector<std::uint8_t>* reply, int reply_timeout_ms, bool half_close,
                  std::string& err, std::string* used_addr = nullptr,
-                 FollowSink* follow = nullptr);
+                 FollowSink* follow = nullptr, const Endpoint* bind_from = nullptr);
 
 struct RecvSpec {
   Proto proto = Proto::Udp;
   Endpoint local;
   bool listen = false;  // TCP: bind + accept one connection instead of connecting out
   int count = 1;        // 0 = until interrupted
-  int timeout_ms = 2000;
+  int timeout_ms = 2000;  // 0 = wait forever
   std::size_t max_bytes = 65535;
   int raw_ip_proto = 6;  // raw only: 6 = capture TCP, 17 = capture UDP
 };
@@ -74,7 +75,9 @@ public:
   RecvSocket& operator=(const RecvSocket&) = delete;
 
   bool open(const RecvSpec& spec, std::string& err);
-  bool run(const RxCallback& on_packet, std::string& err);
+  // `idle` (optional) is set when the loop ended because nothing arrived for
+  // spec.timeout_ms — that is a normal end, not an error.
+  bool run(const RxCallback& on_packet, std::string& err, bool* idle = nullptr);
   bool is_open() const { return fd_ >= 0; }
 
 private:

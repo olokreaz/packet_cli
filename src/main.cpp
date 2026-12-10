@@ -1,4 +1,8 @@
 // packet_cli — send/receive TCP, UDP and raw packets built by a .cpp script.
+#include <unistd.h>
+#include <sys/stat.h>
+
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -6,7 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,14 +28,26 @@ namespace {
 struct Options {
   std::string command = "send";  // send | recv | run | ir | build
   std::string script;
+  std::vector<std::string> extra_sources;  // --with: more translation units
   std::string out;
   std::string name;
   std::string json;  // --json TEXT|@FILE
+
+  // Built-in payload: send these bytes without compiling anything.
+  std::string payload_text;
+  bool payload_from_stdin = false;
+  bool payload_hex = false;
+  bool payload_set = false;
+
+  std::string expr;  // --expr: payload() body compiled on the fly
 
   pk::Proto proto = pk::Proto::Udp;
   pk::Endpoint peer;
   bool listen = false;
   bool connect_mode = false;
+  bool no_cache = false;
+  bool clear_cache = false;
+  bool watch_script = false;
 
   pk::BuildOptions build;
   int count = 1;
@@ -46,6 +64,9 @@ struct Options {
   bool no_reply = false;
   bool hex = false;
   bool quiet = false;
+  bool stats = false;
+  bool bind_set = false;
+  pk::Endpoint local;  // --local: source address for sends
 
   std::vector<std::string> script_args;
 };
@@ -88,6 +109,7 @@ void print_usage() {
       "  --udp | --tcp | --raw transport (default udp); raw builds the whole IP datagram\n"
       "  --name NAME           hint for the script (Host: header, DNS qname, ...)\n"
       "  --json TEXT|@FILE     replaces ctx->json with this document\n"
+      "  --local ADDR[:PORT]   send from this source address (multicast, multi-homed)\n"
       "  --listen              recv: bind and accept (default for tcp)\n"
       "  --connect             recv/tcp: connect to the peer and read what it sends\n"
       "  --reply               send: wait for the reply and print it\n"
@@ -96,24 +118,43 @@ void print_usage() {
       "                        of silence)\n"
       "  --half-close          send/tcp: shutdown(SHUT_WR) before reading the reply\n"
       "  --no-reply            recv: run process_packet but send nothing back\n"
+      "  --watch-script        recv: recompile the script when it (or a header it\n"
+      "                        includes) changes, keeping the socket open\n"
       "  --count N             recv: stop after N packets, 0 = forever (default 1)\n"
-      "  --timeout MS          recv/reply timeout (default 2000)\n"
+      "  --timeout MS          recv/reply idle timeout, 0 = wait forever (default 2000)\n"
       "  --repeat N            send: send the payload N times (default 1)\n"
       "  --delay MS            send: sleep between repeats\n"
       "  --raw-proto tcp|udp   recv --raw: which IP protocol to capture (default tcp)\n"
       "\n"
-      "engine:\n"
+      "payload without a script (send/run; --expr is the one-liner):\n"
+      "  --payload TEXT        send these bytes as-is\n"
+      "  --payload @FILE       ... read from FILE, or from stdin with `--payload -`\n"
+      "  --payload-hex 00ff    ... the same, given as hex (spaces and 0x are allowed)\n"
+      "  --expr 'EXPR'         compile EXPR as the body of payload(out, ctx)\n"
+      "                        e.g. --expr 'out.push_32b(0xdeadbeef).push(ctx->host)'\n"
+      "\n"
+      "script sources:\n"
+      "  --with FILE           compile FILE as another translation unit of the same\n"
+      "                        script: helpers can live in their own .cpp\n"
+      "  --std c++17|c++20     language standard for the script (default c++17).\n"
+      "                        `import pk;` in a script selects c++20 by itself\n"
       "  --engine jit|native   jit = in-process clang -> LLVM IR -> ORC JIT (default)\n"
       "                        native = clang++ -shared + dlopen\n"
       "  -O0..-O3, -Os, -Oz    optimization for the script (default -O2)\n"
       "  --cc-arg ARG          extra clang argument, repeatable\n"
       "  --include DIR, -I DIR extra include directory, repeatable\n"
       "\n"
+      "cache:\n"
+      "  --no-cache            always compile from source\n"
+      "  --clear-cache         remove every cached script and exit\n"
+      "  --cache-dir DIR       override the cache location\n"
+      "\n"
       "output:\n"
       "  --hex                 dump raw bytes\n"
+      "  --stats               print a summary (packets, bytes, rtt) at the end\n"
       "  --quiet               only errors\n"
       "  --out FILE            recv: append received payload bytes to FILE\n"
-      "  -v, --verbose         show which engine was used\n"
+      "  -v, --verbose         show which engine was used, cache hits included\n"
       "  --help                this text\n");
 }
 
@@ -127,6 +168,58 @@ bool read_text_file(const std::string& path, std::string& out) {
   if (!in) return false;
   out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   return true;
+}
+
+std::string make_temp_path(const char* suffix) {
+  std::error_code ec;
+  auto dir = std::filesystem::temp_directory_path(ec);
+  if (ec) dir = ".";
+  std::string tmpl = (dir / (std::string("packet_cli_XXXXXX") + suffix)).string();
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  const int fd = mkstemps(buf.data(), static_cast<int>(std::strlen(suffix)));
+  if (fd >= 0) ::close(fd);
+  return std::string(buf.data());
+}
+
+// "00ff 10 0x20" -> bytes. Spaces, tabs, ':' and 0x prefixes are skipped.
+bool parse_hex(const std::string& text, std::vector<pk::u8>& out) {
+  std::string digits;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '0' && i + 1 < text.size() && (text[i + 1] == 'x' || text[i + 1] == 'X')) {
+      ++i;
+      continue;
+    }
+    if (std::isspace(static_cast<unsigned char>(c)) || c == ':' || c == '-') continue;
+    if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    digits += c;
+  }
+  if (digits.size() % 2 != 0) return false;
+  out.clear();
+  for (std::size_t i = 0; i < digits.size(); i += 2)
+    out.push_back(static_cast<pk::u8>(std::strtoul(digits.substr(i, 2).c_str(), nullptr, 16)));
+  return true;
+}
+
+// ADDR or ADDR:PORT or [v6]:PORT
+void parse_local(const std::string& text, pk::Endpoint& out) {
+  out.host = text;
+  out.port = 0;
+  if (!text.empty() && text[0] == '[') {
+    const auto close = text.find(']');
+    if (close != std::string::npos) {
+      out.host = text.substr(1, close - 1);
+      if (close + 1 < text.size() && text[close + 1] == ':')
+        out.port = static_cast<std::uint16_t>(std::strtoul(text.c_str() + close + 2, nullptr, 10));
+    }
+    return;
+  }
+  const auto colon = text.rfind(':');
+  if (colon != std::string::npos && text.find(':') == colon) {  // exactly one colon: v4
+    out.host = text.substr(0, colon);
+    out.port = static_cast<std::uint16_t>(std::strtoul(text.c_str() + colon + 1, nullptr, 10));
+  }
 }
 
 // ------------------------------------------------------------ script args ---
@@ -291,6 +384,38 @@ struct Session {
   pk::Buffer out{&buf, &kBufVtbl};
   pk::Buffer rout{&rbuf, &kBufVtbl};
 
+  std::vector<pk::u8> payload_bytes;  // --payload / --payload-hex
+  std::string scratch_source;         // --expr: temp .cpp, removed on exit
+
+  // --stats
+  std::uint64_t tx_packets = 0, tx_bytes = 0;
+  std::uint64_t rx_packets = 0, rx_bytes = 0;
+  double rtt_sum_us = 0;
+  std::int64_t rtt_min_us = -1, rtt_max_us = 0;
+  int rtt_samples = 0;
+
+  ~Session() {
+    if (!scratch_source.empty()) ::unlink(scratch_source.c_str());
+  }
+
+  void add_rtt(std::int64_t us) {
+    ++rtt_samples;
+    rtt_sum_us += static_cast<double>(us);
+    if (rtt_min_us < 0 || us < rtt_min_us) rtt_min_us = us;
+    if (us > rtt_max_us) rtt_max_us = us;
+  }
+
+  void print_stats() const {
+    if (!o.stats) return;
+    std::printf("stats: tx %llu packets/%llu bytes, rx %llu packets/%llu bytes",
+                (unsigned long long)tx_packets, (unsigned long long)tx_bytes,
+                (unsigned long long)rx_packets, (unsigned long long)rx_bytes);
+    if (rtt_samples)
+      std::printf(", rtt min/avg/max %.0f/%.0f/%.0f us", (double)rtt_min_us,
+                  rtt_sum_us / rtt_samples, (double)rtt_max_us);
+    std::printf("\n");
+  }
+
   pk::Ctx ctx(std::uint32_t seq, std::uint32_t proto) const {
     pk::Ctx c{};
     c.host = o.peer.host.c_str();
@@ -322,12 +447,59 @@ bool prepare_args(Session& s, std::string& err) {
   return true;
 }
 
-// compiles the script (no-op when none was given: recv works without one)
+// compiles the script (no-op when none was given: recv and --payload work
+// without one)
 bool load_script(Session& s, std::string& err) {
   if (s.o.script.empty()) return true;
-  s.script = pk::Script::load(s.o.script, s.o.build, err);
+  std::vector<std::string> sources{s.o.script};
+  for (const auto& extra : s.o.extra_sources) sources.push_back(extra);
+  s.script = pk::Script::load(sources, s.o.build, err);
   if (!s.script) return false;
   if (s.o.build.verbose) std::fprintf(stderr, "# engine: %s\n", s.script->describe().c_str());
+  return true;
+}
+
+// --expr: the expression becomes the body of payload(), compiled like any other
+// script (and cached like one, since the generated source is content-hashed).
+bool make_expr_source(Session& s, std::string& err) {
+  const std::string tmpl =
+      "#include \"packet/script_api.hpp\"\n"
+      "extern \"C\" void payload(pk::Buffer& out, const pk::Ctx* ctx) {\n"
+      "  (void)ctx;\n"
+      "  " + s.o.expr + ";\n"
+      "}\n";
+
+  // A stable path keyed by the expression text, so repeated runs of the same
+  // --expr hit the script cache instead of compiling a new temp file each time.
+  std::uint64_t h = 1469598103934665603ULL;
+  for (unsigned char c : tmpl) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  char hex[24];
+  std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
+  std::error_code ec;
+  const std::string dir = pk::cache_root(s.o.build) + "/expr";
+  std::filesystem::create_directories(dir, ec);
+  const std::string path = ec ? make_temp_path(".cpp") : dir + "/" + hex + ".cpp";
+  if (path.empty()) {
+    err = "cannot create a file for --expr";
+    return false;
+  }
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) {
+    err = "cannot write " + path;
+    return false;
+  }
+  const bool ok = std::fwrite(tmpl.data(), 1, tmpl.size(), f) == tmpl.size();
+  std::fclose(f);
+  if (!ok) {
+    ::unlink(path.c_str());
+    err = "cannot write " + path;
+    return false;
+  }
+  s.scratch_source = ec ? path : std::string();  // only temp files are removed
+  s.o.script = path;
   return true;
 }
 
@@ -373,8 +545,12 @@ void show_packet(Session& s, const pk::u8* data, std::size_t len, const std::str
 
 int cmd_run(Session& s) {
   pk::Ctx ctx = s.ctx(1, static_cast<std::uint32_t>(pk::proto_number(s.o.proto)));
-  s.buf.v.clear();
-  s.script->payload()(s.out, &ctx);
+  if (s.o.payload_set) {
+    s.buf.v = s.payload_bytes;
+  } else {
+    s.buf.v.clear();
+    s.script->payload()(s.out, &ctx);
+  }
 
   if (s.buf.v.empty()) {
     std::puts("payload() produced nothing (empty buffer)");
@@ -394,8 +570,12 @@ int cmd_send(Session& s) {
   for (int i = 0; i < s.o.repeat; ++i) {
     pk::Ctx ctx = s.ctx(static_cast<std::uint32_t>(i + 1),
                         static_cast<std::uint32_t>(pk::proto_number(s.o.proto)));
-    s.buf.v.clear();
-    s.script->payload()(s.out, &ctx);
+    if (s.o.payload_set) {
+      s.buf.v = s.payload_bytes;
+    } else {
+      s.buf.v.clear();
+      s.script->payload()(s.out, &ctx);
+    }
     if (s.buf.v.empty()) {
       if (!s.o.quiet) std::printf("#%d payload() produced nothing\n", i + 1);
       continue;
@@ -413,6 +593,8 @@ int cmd_send(Session& s) {
     sink.idle_timeout_ms = s.o.timeout_ms;
     sink.on_packet = [&](const std::vector<pk::u8>& data) {
       ++rx_seq;
+      ++s.rx_packets;
+      s.rx_bytes += data.size();
       show_packet(s, data.data(), data.size(), s.o.peer.text(), rx_seq, ctx.protocol, true);
     };
 
@@ -431,11 +613,14 @@ int cmd_send(Session& s) {
     const bool ok = pk::send_packet(s.o.proto, s.o.peer, s.buf.v,
                                     (s.o.wait_reply && !following) ? &reply : nullptr,
                                     s.o.timeout_ms, s.o.half_close, err, &used,
-                                    following ? &sink : nullptr);
+                                    following ? &sink : nullptr,
+                                    s.o.bind_set ? &s.o.local : nullptr);
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
     if (!ok) return fail(err);
+    ++s.tx_packets;
+    s.tx_bytes += s.buf.v.size();
 
     if (!s.o.quiet && !following) {
       const std::string where =
@@ -449,6 +634,9 @@ int cmd_send(Session& s) {
       if (reply.empty()) {
         if (!s.o.quiet) std::puts("no reply");
       } else {
+        ++s.rx_packets;
+        s.rx_bytes += reply.size();
+        s.add_rtt(us);
         show_packet(s, reply.data(), reply.size(), s.o.peer.text(), ctx.seq, ctx.protocol, true);
       }
     }
@@ -460,6 +648,7 @@ int cmd_send(Session& s) {
       nanosleep(&ts, nullptr);
     }
   }
+  s.print_stats();
   return 0;
 }
 
@@ -475,6 +664,65 @@ pk::RecvSpec recv_spec(const Options& o) {
   return spec;
 }
 
+// --------------------------------------------------------- --watch-script ---
+
+struct Stamp {
+  std::string path;
+  long long mtime_ns = 0;
+  long long size = 0;
+};
+
+bool stat_stamp(const std::string& path, Stamp& out) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) return false;
+  out.path = path;
+  out.mtime_ns = static_cast<long long>(st.st_mtim.tv_sec) * 1000000000LL +
+                 static_cast<long long>(st.st_mtim.tv_nsec);
+  out.size = static_cast<long long>(st.st_size);
+  return true;
+}
+
+std::vector<Stamp> snapshot(const pk::Script& script) {
+  std::vector<Stamp> stamps;
+  auto add = [&](const std::string& p) {
+    Stamp s;
+    if (stat_stamp(p, s)) stamps.push_back(s);
+  };
+  for (const auto& p : script.sources()) add(p);
+  for (const auto& p : script.dependencies()) add(p);
+  return stamps;
+}
+
+bool stamps_changed(const std::vector<Stamp>& a, const std::vector<Stamp>& b) {
+  if (a.size() != b.size()) return true;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (a[i].path != b[i].path || a[i].mtime_ns != b[i].mtime_ns || a[i].size != b[i].size)
+      return true;
+  return false;
+}
+
+// Recompiles the script in place when the source or any header it read changed.
+// A failed reload keeps the previous code running, so a half-typed edit does not
+// take the listener down.
+void reload_if_changed(Session& s, std::vector<Stamp>& stamps) {
+  if (!s.script) return;
+  auto now = snapshot(*s.script);
+  if (!stamps_changed(stamps, now)) return;
+
+  std::string err;
+  auto fresh = pk::Script::load(s.script->sources(), s.o.build, err);
+  if (!fresh) {
+    std::fprintf(stderr, "packet_cli: reload failed, still running the old script: %s\n",
+                 err.c_str());
+    stamps = now;  // do not retry until the files change again
+    return;
+  }
+  s.script = std::move(fresh);
+  stamps = snapshot(*s.script);
+  if (!s.o.quiet)
+    std::fprintf(stderr, "# reloaded (%s)\n", s.script->describe().c_str());
+}
+
 int cmd_recv(Session& s, pk::RecvSocket& sock) {
   const pk::RecvSpec& spec = recv_spec(s.o);
 
@@ -485,19 +733,26 @@ int cmd_recv(Session& s, pk::RecvSocket& sock) {
   }
 
   std::uint32_t seq = 0;
-  const bool process = s.script && s.script->has_process();
-  if (s.script && !process && s.o.build.verbose)
+  if (s.script && !s.script->has_process() && s.o.build.verbose)
     std::fprintf(stderr, "# note: %s has no process_packet(), showing built-in dissection only\n",
                  s.o.script.c_str());
 
+  std::vector<Stamp> stamps;
+  if (s.o.watch_script && s.script) stamps = snapshot(*s.script);
+
   std::string err;
+  bool idle = false;
   const bool ok = sock.run(
       [&](const pk::RxPacket& pkt) -> std::vector<pk::u8> {
         ++seq;
+        ++s.rx_packets;
+        s.rx_bytes += pkt.data.size();
+        if (s.o.watch_script) reload_if_changed(s, stamps);
         show_packet(s, pkt.data.data(), pkt.data.size(), pkt.from, seq,
                     static_cast<std::uint32_t>(pk::proto_number(s.o.proto)), false);
         if (out) std::fwrite(pkt.data.data(), 1, pkt.data.size(), out);
 
+        const bool process = s.script && s.script->has_process();
         if (!process || s.rbuf.v.empty() || s.o.no_reply) return {};
         if (!s.o.quiet) {
           std::printf("-> reply %zu bytes\n", s.rbuf.v.size());
@@ -505,17 +760,23 @@ int cmd_recv(Session& s, pk::RecvSocket& sock) {
         }
         return s.rbuf.v;  // copy: the buffer is reused for the next packet
       },
-      err);
+      err, &idle);
 
   if (out) std::fclose(out);
   if (!ok) return fail(err);
+  if (!s.o.quiet)
+    std::printf(idle ? "idle for %d ms, %u packet(s) received\n" : "%u packet(s) received\n",
+                idle ? spec.timeout_ms : static_cast<int>(seq),
+                static_cast<unsigned>(seq));
+  s.print_stats();
   return 0;
 }
 
 int cmd_ir(const Options& o) {
   std::string ir, err;
-  pk::BuildOptions build = o.build;
-  if (!pk::emit_ir(o.script, build, ir, err)) return fail(err);
+  std::vector<std::string> sources{o.script};
+  for (const auto& extra : o.extra_sources) sources.push_back(extra);
+  if (!pk::emit_ir(sources, o.build, ir, err)) return fail(err);
   std::fputs(ir.c_str(), stdout);
   return 0;
 }
@@ -529,8 +790,10 @@ int cmd_build(const Options& o) {
     if (dot != std::string::npos) base = base.substr(0, dot);
     out = base + ".so";
   }
+  std::vector<std::string> sources{o.script};
+  for (const auto& extra : o.extra_sources) sources.push_back(extra);
   std::string err;
-  if (!pk::build_shared(o.script, o.build, out, err)) return fail(err);
+  if (!pk::build_shared(sources, o.build, out, err)) return fail(err);
   std::printf("built %s\n", out.c_str());
   return 0;
 }
@@ -605,6 +868,41 @@ int main(int argc, char** argv) {
     } else if (a == "--script") {
       if (!need("--script")) return 2;
       o.script = argv[++i];
+    } else if (a == "--with" || a == "--tu") {
+      if (!need("--with")) return 2;
+      o.extra_sources.push_back(argv[++i]);
+    } else if (a == "--payload") {
+      if (!need("--payload")) return 2;
+      o.payload_text = argv[++i];
+      o.payload_set = true;
+      o.payload_from_stdin = o.payload_text == "-";
+    } else if (a == "--payload-hex") {
+      if (!need("--payload-hex")) return 2;
+      o.payload_text = argv[++i];
+      o.payload_set = true;
+      o.payload_hex = true;
+    } else if (a == "--expr") {
+      if (!need("--expr")) return 2;
+      o.expr = argv[++i];
+    } else if (a == "--std") {
+      if (!need("--std")) return 2;
+      std::string v = argv[++i];
+      o.build.std_version = v.rfind("c++", 0) == 0 ? v : "c++" + v;
+    } else if (a == "--no-cache") {
+      o.no_cache = true;
+    } else if (a == "--cache-dir") {
+      if (!need("--cache-dir")) return 2;
+      o.build.cache_dir = argv[++i];
+    } else if (a == "--clear-cache") {
+      o.clear_cache = true;
+    } else if (a == "--stats") {
+      o.stats = true;
+    } else if (a == "--local") {
+      if (!need("--local")) return 2;
+      parse_local(argv[++i], o.local);
+      o.bind_set = true;
+    } else if (a == "--watch-script") {
+      o.watch_script = true;
     } else if (a == "--out") {
       if (!need("--out")) return 2;
       o.out = argv[++i];
@@ -669,15 +967,26 @@ int main(int argc, char** argv) {
   }
 
   // Positional form: first free token is the script, the rest are its arguments.
+  // With --payload/--expr there is no script path, so everything is an argument.
   std::size_t pos = 0;
-  if (o.script.empty() && pos < positional.size()) o.script = positional[pos++];
+  if (o.script.empty() && !o.payload_set && o.expr.empty() && pos < positional.size())
+    o.script = positional[pos++];
   for (; pos < positional.size(); ++pos) o.script_args.push_back(positional[pos]);
 
   // --follow listens until the peer goes quiet unless --count was given.
   o.follow_count = (o.follow && !o.count_set) ? 0 : o.count;
 
-  if (o.script.empty() && o.command != "recv")
-    return fail("a script is required: packet_cli [options] -- SCRIPT.cpp");
+  o.build.cache = !o.no_cache;
+
+  if (o.clear_cache) {
+    std::string err;
+    if (!pk::clear_cache(o.build, err)) return fail(err);
+    if (!o.quiet) std::printf("cleared %s\n", pk::cache_root(o.build).c_str());
+    return 0;
+  }
+
+  if (o.script.empty() && o.expr.empty() && !o.payload_set && o.command != "recv")
+    return fail("a script, --expr or --payload is required");
   if (o.command == "recv" && o.peer.port == 0 && o.proto != pk::Proto::Raw)
     return fail("recv needs -port for tcp/udp");
 
@@ -685,6 +994,22 @@ int main(int argc, char** argv) {
   s.o = o;
 
   std::string err;
+  if (!s.o.expr.empty() && !make_expr_source(s, err)) return fail(err);
+  if (s.o.payload_set) {
+    std::string text = s.o.payload_text;
+    if (s.o.payload_from_stdin) {
+      text.assign(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+    } else if (!text.empty() && text[0] == '@') {
+      if (!read_text_file(text.substr(1), text)) return fail("cannot read " + text.substr(1));
+    }
+    if (s.o.payload_hex) {
+      if (!parse_hex(text, s.payload_bytes)) return fail("--payload-hex: odd or non-hex input");
+    } else {
+      s.payload_bytes.assign(text.begin(), text.end());
+    }
+    if (s.payload_bytes.empty()) return fail("--payload: empty payload");
+  }
+
   if (!prepare_args(s, err)) return fail(err);
 
   if (o.command == "recv") {
@@ -696,11 +1021,13 @@ int main(int argc, char** argv) {
     return cmd_recv(s, sock);
   }
 
+  // ir and build only need the source text: no JIT, no socket, no script load.
+  if (o.command == "ir") return cmd_ir(s.o);
+  if (o.command == "build") return cmd_build(s.o);
+
   if (!load_script(s, err)) return fail(err);
   if (o.command == "send") return cmd_send(s);
   if (o.command == "run") return cmd_run(s);
-  if (o.command == "ir") return cmd_ir(s.o);
-  if (o.command == "build") return cmd_build(s.o);
 
   print_usage();
   return 2;

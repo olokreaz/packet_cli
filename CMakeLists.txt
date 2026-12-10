@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(packet_cli LANGUAGES C CXX)
+project(packet_cli VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,7 +13,8 @@ find_package(LLVM REQUIRED CONFIG)
 find_package(Clang REQUIRED CONFIG)
 message(STATUS "Using LLVM ${LLVM_PACKAGE_VERSION} at ${LLVM_DIR}")
 
-# clang++ used for --engine native and as argument source for --engine jit
+# clang++ builds the native engine, the C++20 module interface (import pk;) and
+# is the argument source for the in-process frontend
 find_program(PK_CLANGXX NAMES clang++ HINTS ${LLVM_TOOLS_BINARY_DIR} /usr/bin REQUIRED)
 execute_process(COMMAND ${PK_CLANGXX} -print-resource-dir
                 OUTPUT_VARIABLE PK_CLANG_RESOURCE_DIR
@@ -42,4 +43,17 @@ target_compile_options(packet_cli PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(packet_cli PRIVATE clang-cpp LLVM)
 
 install(TARGETS packet_cli RUNTIME DESTINATION bin)
+# includes packet/pk.cppm: scripts can `import pk;` against an installed tree too
 install(DIRECTORY include/ DESTINATION include)
+
+# e2e.sh needs no privileges; raw_netns.sh needs unshare from util-linux
+enable_testing()
+add_test(NAME e2e
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.sh)
+set_tests_properties(e2e PROPERTIES TIMEOUT 600)
+find_program(PK_UNSHARE NAMES unshare)
+if(PK_UNSHARE)
+  add_test(NAME raw_netns
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/raw_netns.sh)
+  set_tests_properties(raw_netns PROPERTIES TIMEOUT 120)
+endif()

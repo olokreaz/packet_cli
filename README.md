@@ -31,6 +31,10 @@ packet_cli recv --udp -port 5006 -- examples/udp_echo.cpp
 packet_cli -h localhost -port 5006 --udp -- examples/udp_echo.cpp name="bob" count=3 --reply
 ```
 
+Скрипт нужен не всегда: `--payload`, `--payload-hex` и `--expr` собирают пакет без
+файла, а сама компиляция кэшируется по содержимому — повторный запуск того же скрипта
+занимает десятки миллисекунд вместо секунды (подробно ниже, «Кэш», «Модули»).
+
 ## Сборка под Arch Linux
 
 Всё нужное есть в официальных репозиториях Arch, AUR не нужен:
@@ -294,6 +298,8 @@ if (j["type"].str() == "ping") out.push_json("{\"pong\":true}");
 | `examples/wire_metrics.cpp` | тот же заголовок + JSON-тело, конфиг из `--json @file` |
 | `examples/wire_format.hpp` | общий формат: заголовок 16 байт, CRC-32 IEEE, `put_frame/verify` |
 | `examples/xxd_probe.cpp` | ваншот: отправил пакет и печатает ответы через `pk::xxd` |
+| `examples/module_echo.cpp` | тот же echo, но через `import pk;` (C++20 module) |
+| `examples/split_main.cpp` + `split_helpers.cpp` | скрипт из двух единиц трансляции (`--with`) |
 
 ```bash
 # echo-сервер и клиент к нему
@@ -343,14 +349,161 @@ sudo ./build/packet_cli recv --raw --raw-proto udp -h 127.0.0.1 -- examples/raw_
 | `--count N`, `--timeout MS` | сколько принять и сколько ждать (0 = бесконечно) |
 | `--repeat N`, `--delay MS` | повторы отправки и пауза |
 | `--raw-proto tcp\|udp` | `recv --raw`: что захватывать |
+| `--payload TEXT`, `--payload @FILE`, `--payload -` | отправить эти байты без скрипта |
+| `--payload-hex HEX` | то же, но байты заданы в hex (`0x`/пробелы допустимы) |
+| `--expr EXPR` | скомпилировать EXPR как тело `payload(out, ctx)` |
+| `--with FILE` | ещё одна единица трансляции того же скрипта |
+| `--std c++17\|c++20` | стандарт для скрипта (`import pk;` включает c++20 сам) |
+| `--watch-script` | `recv`: пересобирать скрипт при изменении, не закрывая сокет |
+| `--local ADDR[:PORT]` | локальный адрес-источник для отправки |
+| `--stats` | итоговая сводка: пакеты, байты, rtt min/avg/max |
 | `--engine jit\|native` | JIT через ORC (по умолчанию) или clang++ `-shared` + dlopen |
 | `-O0..-O3`, `-Os`, `-Oz` | оптимизация скрипта (по умолчанию `-O2`) |
 | `--cc-arg ARG`, `--include DIR` | дополнительные аргументы clang |
+| `--no-cache`, `--cache-dir DIR`, `--clear-cache` | управление кэшем скриптов |
 | `--hex`, `--quiet`, `--out FILE`, `-v` | вывод и запись принятых байт в файл |
+
+## Пакет без скрипта: `--payload`, `--payload-hex`, `--expr`
+
+Для «послать вот эти байты» компилировать нечего:
+
+```bash
+./build/packet_cli -h 127.0.0.1 -port 5006 --udp --payload "hello" --reply
+./build/packet_cli -h 127.0.0.1 -port 5006 --udp --payload-hex "de ad 0xbe 0xef"
+./build/packet_cli -h 127.0.0.1 -port 5006 --udp --payload @body.bin   # из файла
+printf 'hello' | ./build/packet_cli -h 127.0.0.1 -port 5006 --udp --payload -   # из stdin
+```
+
+`--expr` — один expression как тело `payload()`, с полным доступом к `pk::Buffer` и `pk::Ctx`:
+
+```bash
+./build/packet_cli -h 1.1.1.1 -port 53 --udp \
+    --expr 'out.push_16b(0x1234).push_32b(ctx->port)'
+```
+
+Сгенерированный исходник лежит в каталоге кэша под хешем своего текста, поэтому одна и
+та же команда во второй раз берётся из кэша, как обычный скрипт.
+
+## Кэш скомпилированных скриптов
+
+Компиляция не повторяется, если входные данные не изменились. Кэш включён по умолчанию,
+ключ — **содержимое**, а не время модификации:
+
+* SHA/xxh3-128 по байтам скрипта, абсолютный путь (влияет на `__FILE__` и резолв
+  `#include`), флаги (`-O2`, `--std`, `--cc-arg`, `-I` по порядку), triple, версия
+  LLVM/clang;
+* рядом с объектом лежит сайдкар с зависимостями, полученный от самого clang
+  (`DependencyOutputOpts`): скрипт плюс каждый заголовок, который был реально открыт.
+  На старте хеши сравниваются — правка `wire_format.hpp` или `script_api.hpp`
+  инвалидирует кэш, хотя сам скрипт не менялся;
+* изменение mtime/`touch` ничего не инвалидирует (проверяется содержимое), а
+  `git checkout` не даёт ложных попаданий.
+
+Запись атомарная: `<key>.bc.tmp.<pid>` → `rename`, рядом `.<key>.deps`. Половины файла
+читатель не увидит, два параллельных запуска просто пишут одно и то же. Ошибки компиляции
+не кэшируются — диагностика всегда свежая.
+
+```bash
+PK_CACHE_DIR=/tmp/pk ./build/packet_cli run -- examples/udp_echo.cpp      # 0.5-1.3 s, промах
+PK_CACHE_DIR=/tmp/pk ./build/packet_cli run -- examples/udp_echo.cpp      # ~0.04 s, попадание
+./build/packet_cli -v --  script.cpp        # # engine: jit (... cache 1/1 -> ORC LLJIT)
+./build/packet_cli --clear-cache            # снести всё
+./build/packet_cli --no-cache  --  script.cpp
+./build/packet_cli --cache-dir /tmp/pk --  script.cpp
+```
+
+Каталог по умолчанию: `$PK_CACHE_DIR`, иначе `$XDG_CACHE_HOME/packet_cli`, иначе
+`~/.cache/packet_cli`. Для кэша JIT в каталоге лежат три вида файлов: `jit/` (биткод
+скрипта + зависимости), `pcm/` (модуль `pk` — см. ниже) и `expr/` (исходники `--expr`).
+
+## Модули
+
+Два независимых смысла, оба про «скрипт — это не один файл».
+
+### C++20 module: `import pk;`
+
+Вместо `#include "packet/script_api.hpp"` можно написать `import pk;` — packet_cli
+определяет это по тексту скрипта, сам включает C++20 и сам собирает
+`packet/pk.cppm` в precompiled-модуль (`.pcm` + объект с телами inline-функций),
+один раз, в том же кэше:
+
+```cpp
+#include <cstdio>
+import pk;                       // вместо #include "packet/script_api.hpp"
+
+extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) {
+  out.push_16b(0x4d4b).push("module ").push(ctx->arg_str("name", "world")).push_8b(0);
+}
+```
+
+```bash
+./build/packet_cli run -v -- examples/module_echo.cpp
+# # engine: jit (... c++20, import pk, cache 0/1 -> ORC LLJIT)
+```
+
+Первый запуск платит за сборку модуля (~2 s в кэш), дальше импорт дешевле на порядок:
+разбор заголовка вместе с libstdc++ — 0.5–1.3 s, десериализация `.pcm` — ~0.06 s. Для
+скриптов, которые вы запускаете десятки раз, это заметнее, чем даже кэш биткода.
+
+Ограничение одно: макросы через границу модуля не переходят, поэтому вместо
+`PKF(name)` в модульном скрипте пишется `pk::field("name", name)`. Модуль строится
+тем же `clang++`, что указан в сборе (`PK_DEFAULT_CLANGXX`), и лежит в
+`<cache>/pcm/<hash>/{pk.pcm,pk.o}`.
+
+### Несколько `.cpp` в одном скрипте: `--with`
+
+Хелперы можно держать отдельным файлом — он компилируется как своя единица трансляции
+и попадает в тот же JIT, так что обычные extern-функции и линковка не нужны:
+
+```bash
+./build/packet_cli run -- examples/split_main.cpp --with examples/split_helpers.cpp
+```
+
+Каждая единица кэшируется отдельно (`cache 2/2`), `build` сшивает их в один `.so`
+(`clang++ -shared a.cpp b.cpp`), `ir` печатает IR каждого модуля с заголовком-путём.
+
+## Живая перезагрузка: `--watch-script`
+
+`recv` может пересобирать скрипт на ходу, не закрывая сокет:
+
+```bash
+./build/packet_cli recv --udp -port 5006 --count 0 --timeout 0 \
+    --watch-script -- examples/udp_echo.cpp
+```
+
+Перед обработкой каждого пакета проверяются mtime/size скрипта и всех заголовков,
+которые он прочитал (список берётся из кэша зависимостей). Файл изменился — скрипт
+перекомпилируется, сокет, счётчики и буферы остаются. Если новая версия не собирается,
+в stderr уходит диагностика clang, а **продолжает работать старая** — половина правки
+не роняет слушателя.
+
+## Статистика: `--stats`
+
+```bash
+./build/packet_cli -h 127.0.0.1 -port 5006 --udp -- examples/udp_echo.cpp \
+    --repeat 5 --reply --stats
+# stats: tx 5 packets/40 bytes, rx 5 packets/45 bytes, rtt min/avg/max 71/88/120 us
+```
+
+`recv` в конце печатает, сколько принято, и отдельно — если цикл закончился по тишине:
+
+```
+# packet_cli recv --udp -port 5006 --timeout 300
+idle for 300 ms, 0 packet(s) received
+```
+
+`--timeout 0` означает «ждать вечно» (и для `recv`, и для `--reply`, и для `--follow`),
+`--timeout 300` на тишине завершается с кодом 0 — это не ошибка. Раньше «0 = бесконечно»
+было только в документации; теперь так и работает.
 
 ## Нюансы, проверенные на практике
 
 * `--raw` требует root или `CAP_NET_RAW`; без них команда падает с внятным сообщением.
+* UDP-сокеты включают `SO_BROADCAST`, поэтому `-h 255.255.255.255` работает без
+  предварительного `setsockopt` руками; `--local ADDR` привязывает источник (нужно для
+  мультикаста и многоадресных хостов).
+* Таймаут в `recv` — не ошибка: тишина в течение `--timeout` завершает цикл с кодом 0
+  и строкой `idle for N ms`. `--timeout 0` — ждать вечно.
 * Полузакрытие TCP (`--half-close`) по умолчанию выключено: часть серверов и
   балансировщиков считает `SHUT_WR` сразу после запроса обрывом клиента и отвечает
   пустотой.
@@ -364,6 +517,12 @@ sudo ./build/packet_cli recv --raw --raw-proto udp -h 127.0.0.1 -- examples/raw_
 ## Тесты
 
 ```bash
-bash tests/e2e.sh          # аргументы, JSON, udp/tcp, process_packet, ошибки
+ctest --test-dir build --output-on-failure   # то же, что два скрипта ниже
+bash tests/e2e.sh          # аргументы, JSON, udp/tcp, кэш, модули, --with, --watch-script
 bash tests/raw_netns.sh    # raw-режим в приватном network namespace (нужен unshare)
 ```
+
+`e2e.sh` не требует root и внешней сети: поднимает локальные udp/tcp-серверы на python,
+гоняет оба движка, проверяет попадания в кэш, правку исходника, `import pk;`, склейку
+двух `.cpp`, `--payload*`/`--expr`, коды возврата `recv` и живую перезагрузку скрипта
+(включая случай, когда новая версия не компилируется).
