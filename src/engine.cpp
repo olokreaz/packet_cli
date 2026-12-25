@@ -16,6 +16,11 @@
 #include <string>
 #include <vector>
 
+#include "clang/AST/ASTConsumer.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/CodeGen/CodeGenAction.h"
@@ -781,6 +786,121 @@ std::unique_ptr<Script> Script::load(const std::vector<std::string>& sources,
     return nullptr;
   }
   return script;
+}
+
+class OptionAstVisitor : public clang::RecursiveASTVisitor<OptionAstVisitor> {
+public:
+  explicit OptionAstVisitor(clang::ASTContext& ctx, std::vector<OptionInfo>& options)
+      : ctx_(ctx), options_(options) {}
+
+  bool VisitFieldDecl(clang::FieldDecl* fd) {
+    std::string bind_name;
+    std::string desc_text;
+
+    for (const auto* attr : fd->attrs()) {
+      if (const auto* ann = clang::dyn_cast<clang::AnnotateAttr>(attr)) {
+        llvm::StringRef text = ann->getAnnotation();
+        if (text.starts_with("pk::bind:")) {
+          bind_name = text.substr(9).str();
+        } else if (text.starts_with("pk::desc:")) {
+          desc_text = text.substr(9).str();
+        }
+      }
+    }
+
+    if (!bind_name.empty() || !desc_text.empty()) {
+      OptionInfo info;
+      info.name = fd->getNameAsString();
+      info.type = fd->getType().getAsString();
+      info.bind = bind_name.empty() ? info.name : bind_name;
+      info.desc = desc_text;
+      options_.push_back(info);
+    }
+    return true;
+  }
+
+private:
+  clang::ASTContext& ctx_;
+  std::vector<OptionInfo>& options_;
+};
+
+class OptionAstConsumer : public clang::ASTConsumer {
+public:
+  explicit OptionAstConsumer(std::vector<OptionInfo>& options) : options_(options) {}
+
+  void HandleTranslationUnit(clang::ASTContext& ctx) override {
+    OptionAstVisitor visitor(ctx, options_);
+    visitor.TraverseDecl(ctx.getTranslationUnitDecl());
+  }
+
+private:
+  std::vector<OptionInfo>& options_;
+};
+
+class InspectAction : public clang::ASTFrontendAction {
+public:
+  explicit InspectAction(std::vector<OptionInfo>& options) : options_(options) {}
+
+  std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance& ci,
+                                                       llvm::StringRef file) override {
+    return std::make_unique<OptionAstConsumer>(options_);
+  }
+
+private:
+  std::vector<OptionInfo>& options_;
+};
+
+bool inspect_script_options(const std::vector<std::string>& sources, const BuildOptions& opts,
+                           std::vector<OptionInfo>& options, std::string& err) {
+  BuildOptions eff = opts;
+  std::string pcm_dir, pcm_object;
+  for (const auto& s : sources) {
+    if (usesPkModule(s)) {
+      eff.std_version = "c++20";
+      if (!ensurePcm(eff, pcm_dir, pcm_object, err)) return false;
+      break;
+    }
+  }
+
+  for (const auto& script : sources) {
+    clang::DiagnosticOptions drvOpts;
+    llvm::IntrusiveRefCntPtr<clang::DiagnosticIDs> drvIds(new clang::DiagnosticIDs());
+    auto* drvPrinter = new clang::TextDiagnosticPrinter(llvm::errs(), drvOpts);
+    clang::DiagnosticsEngine drvDiags(drvIds, drvOpts, drvPrinter, /*ShouldOwnClient=*/true);
+
+    clang::driver::Driver drv(eff.clangxx, llvm::sys::getDefaultTargetTriple(), drvDiags);
+    std::vector<std::string> args = {eff.clangxx, "-x", "c++", "-std=" + eff.std_version, eff.opt};
+    for (const char* w : kWarningFlags) args.push_back(w);
+    args.push_back("-fsyntax-only");
+    if (!pcm_dir.empty()) args.push_back("-fprebuilt-module-path=" + pcm_dir);
+    for (auto& f : includeFlags(script, eff)) args.push_back(f);
+    for (auto& a : eff.cc_args) args.push_back(a);
+    args.push_back(script);
+
+    std::vector<const char*> argv;
+    argv.reserve(args.size());
+    for (auto& a : args) argv.push_back(a.c_str());
+
+    std::unique_ptr<clang::driver::Compilation> comp(drv.BuildCompilation(argv));
+    if (!comp) continue;
+
+    const clang::driver::Command* cc1 = nullptr;
+    for (auto& job : comp->getJobs()) {
+      cc1 = &job;
+      break;
+    }
+    if (!cc1) continue;
+
+    clang::CompilerInstance ci;
+    ci.createDiagnostics();
+    if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), cc1->getArguments(),
+                                                   ci.getDiagnostics()))
+      continue;
+
+    InspectAction action(options);
+    ci.ExecuteAction(action);
+  }
+  return true;
 }
 
 bool emit_ir(const std::vector<std::string>& sources, const BuildOptions& opts, std::string& out,

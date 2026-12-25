@@ -140,7 +140,7 @@ void print_usage() {
       "script sources:\n"
       "  --with FILE           compile FILE as another translation unit of the same\n"
       "                        script: helpers can live in their own .cpp\n"
-      "  --std c++17|c++20     language standard for the script (default c++17).\n"
+      "  --std c++17|c++20|c++23 language standard for the script (default c++20).\n"
       "                        `import pk;` in a script selects c++20 by itself\n"
       "  --engine jit|native   jit = in-process clang -> LLVM IR -> ORC JIT (default)\n"
       "                        native = clang++ -shared + dlopen\n"
@@ -875,6 +875,7 @@ int main(int argc, char** argv) {
 
   std::vector<std::string> positional;
   bool next_is_positional = false;
+  bool has_script_arg_help = false;
 
   auto need = [&](const char* what) {
     if (i + 1 >= argc) {
@@ -900,9 +901,15 @@ int main(int argc, char** argv) {
     if (a == "--") {
       next_is_positional = true;
     } else if (a == "--help") {
-      print_usage();
-      return 0;
-    } else if (a == "-h" || a == "--host") {
+      has_script_arg_help = true;
+    } else if (a == "-h") {
+      // Check if -h is host or help
+      if (i + 1 < argc && argv[i + 1][0] != '-') {
+        o.peer.host = argv[++i];
+      } else {
+        has_script_arg_help = true;
+      }
+    } else if (a == "--host") {
       if (!need("--host")) return 2;
       o.peer.host = argv[++i];
     } else if (a == "-p" || a == "-port" || a == "--port") {
@@ -1025,10 +1032,40 @@ int main(int argc, char** argv) {
 
   // Positional form: first free token is the script, the rest are its arguments.
   // With --payload/--expr there is no script path, so everything is an argument.
+  bool help_script = false;
   std::size_t pos = 0;
   if (o.script.empty() && !o.payload_set && o.expr.empty() && pos < positional.size())
     o.script = positional[pos++];
-  for (; pos < positional.size(); ++pos) o.script_args.push_back(positional[pos]);
+  for (; pos < positional.size(); ++pos) {
+    if (positional[pos] == "--help" || positional[pos] == "-h") help_script = true;
+    else o.script_args.push_back(positional[pos]);
+  }
+
+  if (has_script_arg_help && o.script.empty()) {
+    print_usage();
+    return 0;
+  }
+
+  if ((help_script || has_script_arg_help) && !o.script.empty()) {
+    std::vector<pk::OptionInfo> opt_infos;
+    std::string err;
+    std::vector<std::string> sources{o.script};
+    for (const auto& extra : o.extra_sources) sources.push_back(extra);
+    pk::inspect_script_options(sources, o.build, opt_infos, err);
+
+    std::printf("Options for script '%s':\n", o.script.c_str());
+    if (opt_infos.empty()) {
+      std::printf("  (no options declared with PK_BIND or PK_DESC attributes)\n");
+    } else {
+      for (const auto& info : opt_infos) {
+        std::printf("  %-16s %-16s (bind: %s)\n", info.name.c_str(), info.type.c_str(), info.bind.c_str());
+        if (!info.desc.empty()) {
+          std::printf("      %s\n", info.desc.c_str());
+        }
+      }
+    }
+    return 0;
+  }
 
   // --follow listens until the peer goes quiet unless --count was given.
   o.follow_count = (o.follow && !o.count_set) ? 0 : o.count;

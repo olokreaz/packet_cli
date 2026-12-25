@@ -473,35 +473,61 @@ extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) {
 Каждая единица кэшируется отдельно (`cache 2/2`), `build` сшивает их в один `.so`
 (`clang++ -shared a.cpp b.cpp`), `ir` печатает IR каждого модуля с заголовком-путём.
 
-## Форматирование и вывод структур: `PK_STRUCT` и `pk::print`
+## Вывод структур без макросов и вызов помощи по скрипту
 
-Чтобы в скрипте красиво печатать C++ структуры с полями и вложенными структурами (в стиле `A { a = 42, b = B { x = 10, s = "nested struct" } }`), объявите макрос `PK_STRUCT` внутри структуры:
+### Автоматический вывод обычных структур через `pk::print`
+
+Никаких специальных макросов или ручного описания каждого поля не требуется. `pk::print(obj)` или `pk::print(&obj)` использует возможности C++20 (structured binding / compile-time reflection над aggregate-структурами), чтобы автоматически разобрать структуру и вывести её поля:
 
 ```cpp
 #include "packet/script_api.hpp"
 
-struct B {
-  int x = 10;
-  std::string s = "nested struct";
-  PK_STRUCT(B, PKF(x), PKF(s));
+struct Inner {
+  int x = 100;
+  std::string label = "nested";
 };
 
-struct A {
-  int a = 42;
-  B b;
-  std::vector<int> numbers = {1, 2, 3};
-  bool active = true;
-  PK_STRUCT(A, PKF(a), PKF(b), PKF(numbers), PKF(active));
+struct PacketHeader {
+  int code = 1;
+  Inner inner;
+  std::vector<int> tags = {10, 20};
 };
 
 extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) {
-  A obj;
-  pk::print(obj);   // печатает A { a = 42, b = B { x = 10, s = "nested struct" }, numbers = [1, 2, 3], active = true }
-  pk::print(&obj);  // работает так же для указателей / ссылок
+  PacketHeader hdr;
+  pk::print(hdr);   // выведет: { 1, { 100, "nested" }, [10, 20] }
+  pk::print(&hdr);  // выведет: { 1, { 100, "nested" }, [10, 20] }
 }
 ```
 
-`PK_STRUCT` одновременно связывает структуру с командной строкой/JSON (через `bind(ctx)`) и регистрирует поля для отображения в `pk::print()`.
+### Разбор атрибутов `PK_BIND` / `PK_DESC` и `packet_cli script.cpp --help`
+
+Для описания CLI-параметров и помощи по скрипту можно аннотировать поля и структуры C++ атрибутами:
+
+```cpp
+#include "packet/script_api.hpp"
+
+struct PK_DESC("Настройки подключения") ServerConfig {
+  PK_BIND("port") PK_DESC("Порт сервера (по умолчанию 8080)") int port = 8080;
+  PK_BIND("host") PK_DESC("Адрес хоста") std::string host = "127.0.0.1";
+};
+```
+
+Запуск справки по скрипту через AST-анализатор Clang:
+
+```bash
+packet_cli run examples/struct_print_auto.cpp --help
+```
+
+Выведет список зарегистрированных параметров, их типы и описания:
+
+```text
+Options for script 'examples/struct_print_auto.cpp':
+  port             int              (bind: port)
+      Порт сервера (по умолчанию 8080)
+  host             std::string      (bind: host)
+      Адрес хоста
+```
 
 ## Живая перезагрузка: `--watch-script`
 

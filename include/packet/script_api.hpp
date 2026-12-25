@@ -648,15 +648,32 @@ private:
 };
 
 // ------------------------------------------------------------------ dumps ---
-// Pretty print a struct / object fields in script code:
+// Pretty print any type, struct or object fields in script code:
 //
-//   struct B { int x = 10; std::string s = "test"; PK_STRUCT(B, PKF(x), PKF(s)); };
-//   struct A { int a = 1; B b; PK_STRUCT(A, PKF(a), PKF(b)); };
+//   struct B { int x = 10; std::string s = "nested"; };
+//   struct A { int a = 1; B b; std::vector<int> nums = {1, 2}; };
 //
 //   A obj;
-//   pk::print(obj);       // A { a = 1, b = B { x = 10, s = "test" } }
-//   pk::print(&obj);      // A { a = 1, b = B { x = 10, s = "test" } }
+//   pk::print(obj);       // { 1, { 10, "nested" }, [1, 2] }
+//   pk::print(&obj);      // { 1, { 10, "nested" }, [1, 2] }
+//   // If PK_STRUCT macro is used, field names are printed too:
+//   // A { a = 1, b = B { x = 10, s = "nested" }, nums = [1, 2] }
 //
+struct any_type {
+  template <class T> operator T();
+};
+
+template <class T, class... Args>
+constexpr std::size_t count_fields() {
+  if constexpr (sizeof...(Args) > 8) {
+    return 0;
+  } else if constexpr (requires { T{ Args{}..., any_type{} }; }) {
+    return count_fields<T, Args..., any_type>();
+  } else {
+    return sizeof...(Args);
+  }
+}
+
 template <class T, class = void>
 struct HasReflectPrint : std::false_type {};
 
@@ -700,9 +717,37 @@ public:
       std::printf("%llu", static_cast<unsigned long long>(v));
     } else if constexpr (std::is_floating_point_v<RawT>) {
       std::printf("%g", static_cast<double>(v));
+    } else if constexpr (std::is_aggregate_v<RawT>) {
+      print_aggregate(v);
     } else {
       std::printf("?");
     }
+  }
+
+  template <class T>
+  static void print_aggregate(const T& v) {
+    constexpr auto N = count_fields<T>();
+    std::printf("{ ");
+    if constexpr (N == 1) {
+      auto const& [a1] = v; print_val(a1);
+    } else if constexpr (N == 2) {
+      auto const& [a1, a2] = v; print_val(a1); std::printf(", "); print_val(a2);
+    } else if constexpr (N == 3) {
+      auto const& [a1, a2, a3] = v; print_val(a1); std::printf(", "); print_val(a2); std::printf(", "); print_val(a3);
+    } else if constexpr (N == 4) {
+      auto const& [a1, a2, a3, a4] = v; print_val(a1); std::printf(", "); print_val(a2); std::printf(", "); print_val(a3); std::printf(", "); print_val(a4);
+    } else if constexpr (N == 5) {
+      auto const& [a1, a2, a3, a4, a5] = v; print_val(a1); std::printf(", "); print_val(a2); std::printf(", "); print_val(a3); std::printf(", "); print_val(a4); std::printf(", "); print_val(a5);
+    } else if constexpr (N == 6) {
+      auto const& [a1, a2, a3, a4, a5, a6] = v; print_val(a1); std::printf(", "); print_val(a2); std::printf(", "); print_val(a3); std::printf(", "); print_val(a4); std::printf(", "); print_val(a5); std::printf(", "); print_val(a6);
+    } else if constexpr (N == 7) {
+      auto const& [a1, a2, a3, a4, a5, a6, a7] = v; print_val(a1); std::printf(", "); print_val(a2); std::printf(", "); print_val(a3); std::printf(", "); print_val(a4); std::printf(", "); print_val(a5); std::printf(", "); print_val(a6); std::printf(", "); print_val(a7);
+    } else if constexpr (N == 8) {
+      auto const& [a1, a2, a3, a4, a5, a6, a7, a8] = v; print_val(a1); std::printf(", "); print_val(a2); std::printf(", "); print_val(a3); std::printf(", "); print_val(a4); std::printf(", "); print_val(a5); std::printf(", "); print_val(a6); std::printf(", "); print_val(a7); std::printf(", "); print_val(a8);
+    } else {
+      std::printf("...");
+    }
+    std::printf(" }");
   }
 };
 
@@ -885,6 +930,13 @@ inline void ip4(u8 out[4], u8 a, u8 b, u8 c, u8 d) {
 }
 
 }  // namespace pk
+
+// Attributes for reflection and CLI argument binding:
+//   struct PK_DESC("Server config") Config {
+//     PK_BIND("port") PK_DESC("Port number") int port = 8080;
+//   };
+#define PK_BIND(name) __attribute__((annotate("pk::bind:" name)))
+#define PK_DESC(text) __attribute__((annotate("pk::desc:" text)))
 
 // Short form of pk::field("name", name) for a field that is in scope.
 #define PKF(name) ::pk::field(#name, name)

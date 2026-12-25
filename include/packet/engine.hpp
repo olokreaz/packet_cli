@@ -13,7 +13,7 @@ enum class EngineKind { Jit, Native };
 struct BuildOptions {
   EngineKind engine = EngineKind::Jit;
   std::string opt = "-O2";
-  std::string std_version = "c++17";      // --std; a script with `import pk;` is forced to c++20
+  std::string std_version = "c++20";      // --std; default is c++20 (c++17|c++20|c++23)
   std::vector<std::string> cc_args;       // extra clang arguments
   std::vector<std::string> include_dirs;  // extra -I
   bool verbose = false;
@@ -63,7 +63,16 @@ private:
   std::vector<std::string> sources_;
 };
 
-// `packet_cli ir`: sources -> textual LLVM IR (always through the JIT path).
+struct OptionInfo {
+  std::string name;
+  std::string type;
+  std::string bind;
+  std::string desc;
+};
+
+// Inspects AST annotations or exports script config options.
+bool inspect_script_options(const std::vector<std::string>& sources, const BuildOptions& opts,
+                           std::vector<OptionInfo>& options, std::string& err);
 bool emit_ir(const std::vector<std::string>& sources, const BuildOptions& opts, std::string& out,
              std::string& err);
 inline bool emit_ir(const std::string& source, const BuildOptions& opts, std::string& out,
