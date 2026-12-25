@@ -31,4 +31,28 @@ rm -f "$OUT"
 
 if [ "$rc" -ne 0 ]; then echo "FAIL: raw pipeline exited with $rc"; fail=1; fi
 if [ "$fail" -eq 0 ]; then echo "raw mode ok"; fi
+
+echo "--- testing capture mode ---"
+CAP_OUT=$(mktemp)
+unshare -r -n -- bash -c '
+set -e
+ip link set lo up
+"$0" capture --port 2281 --proto tcp --count 1 --timeout 4000 > "$1" 2>&1 &
+CAP_PID=$!
+sleep 0.5
+python3 -c "
+import socket
+s = socket.socket(); s.bind((\"127.0.0.1\", 2281)); s.listen(1)
+c = socket.socket(); c.connect((\"127.0.0.1\", 2281))
+c.sendall(b\"TEST_CAPTURE_DATA\")
+c.close(); s.close()
+"
+wait $CAP_PID
+' "$BIN" "$CAP_OUT"
+rc=$?
+
+grep -q "TCP  .* -> 2281" "$CAP_OUT" || { echo "FAIL: capture mode missed TCP port 2281"; fail=1; }
+rm -f "$CAP_OUT"
+
+if [ "$fail" -eq 0 ]; then echo "capture mode ok"; fi
 exit "$fail"

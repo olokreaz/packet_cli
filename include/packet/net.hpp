@@ -63,6 +63,8 @@ struct RecvSpec {
   int timeout_ms = 2000;  // 0 = wait forever
   std::size_t max_bytes = 65535;
   int raw_ip_proto = 6;  // raw only: 6 = capture TCP, 17 = capture UDP
+  bool capture = false;  // passive port capture mode (AF_PACKET)
+  std::string iface;     // capture interface (e.g. "lo", empty = all)
 };
 
 // Receiving socket that can be opened *before* the script is compiled, so no

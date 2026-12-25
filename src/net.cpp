@@ -11,8 +11,15 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <net/ethernet.h>
+#include <net/if.h>
+#include <netpacket/packet.h>
+#endif
+
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 
 namespace pk {
@@ -184,6 +191,103 @@ bool read_reply(int fd, int timeout_ms, std::vector<std::uint8_t>& out, std::str
   }
 }
 
+bool match_capture_packet(const std::uint8_t* buf, std::size_t len, const RecvSpec& spec,
+                          std::string& from) {
+  if (!buf || len == 0) return false;
+
+  std::size_t offset = 0;
+  if (len >= 14) {
+    const std::uint16_t ethertype = static_cast<std::uint16_t>((buf[12] << 8) | buf[13]);
+    if (ethertype == 0x0800 || ethertype == 0x86dd) {
+      offset = 14;
+    }
+  }
+
+  const std::size_t rem = len - offset;
+  if (rem < 20) return false;
+
+  const std::uint8_t version = buf[offset] >> 4;
+
+  if (version == 4) {
+    const std::uint8_t ihl = static_cast<std::uint8_t>((buf[offset] & 0x0f) * 4);
+    if (ihl < 20 || rem < ihl) return false;
+
+    const std::uint8_t ip_proto = buf[offset + 9];
+    if (spec.proto == Proto::Tcp && ip_proto != 6) return false;
+    if (spec.proto == Proto::Udp && ip_proto != 17) return false;
+
+    std::uint16_t sport = 0, dport = 0;
+    const std::size_t l4_rem = rem - ihl;
+    if (ip_proto == 6) {
+      if (l4_rem < 20) return false;
+      sport = static_cast<std::uint16_t>((buf[offset + ihl] << 8) | buf[offset + ihl + 1]);
+      dport = static_cast<std::uint16_t>((buf[offset + ihl + 2] << 8) | buf[offset + ihl + 3]);
+    } else if (ip_proto == 17) {
+      if (l4_rem < 8) return false;
+      sport = static_cast<std::uint16_t>((buf[offset + ihl] << 8) | buf[offset + ihl + 1]);
+      dport = static_cast<std::uint16_t>((buf[offset + ihl + 2] << 8) | buf[offset + ihl + 3]);
+    } else {
+      if (spec.proto != Proto::Raw) return false;
+    }
+
+    const std::uint16_t target_port = spec.local.port;
+    if (target_port > 0 && sport != target_port && dport != target_port) {
+      return false;
+    }
+
+    char sbuf[24], dbuf[24];
+    std::snprintf(sbuf, sizeof sbuf, "%u.%u.%u.%u", buf[offset + 12], buf[offset + 13],
+                  buf[offset + 14], buf[offset + 15]);
+    std::snprintf(dbuf, sizeof dbuf, "%u.%u.%u.%u", buf[offset + 16], buf[offset + 17],
+                  buf[offset + 18], buf[offset + 19]);
+
+    from = std::string(sbuf) + ":" + std::to_string(sport) + " -> " + std::string(dbuf) + ":" +
+           std::to_string(dport);
+    return true;
+  } else if (version == 6) {
+    if (rem < 40) return false;
+    const std::uint8_t next_hdr = buf[offset + 6];
+    if (spec.proto == Proto::Tcp && next_hdr != 6) return false;
+    if (spec.proto == Proto::Udp && next_hdr != 17) return false;
+
+    std::uint16_t sport = 0, dport = 0;
+    const std::size_t l4_rem = rem - 40;
+    if (next_hdr == 6) {
+      if (l4_rem < 20) return false;
+      sport = static_cast<std::uint16_t>((buf[offset + 40] << 8) | buf[offset + 40 + 1]);
+      dport = static_cast<std::uint16_t>((buf[offset + 40 + 2] << 8) | buf[offset + 40 + 3]);
+    } else if (next_hdr == 17) {
+      if (l4_rem < 8) return false;
+      sport = static_cast<std::uint16_t>((buf[offset + 40] << 8) | buf[offset + 40 + 1]);
+      dport = static_cast<std::uint16_t>((buf[offset + 40 + 2] << 8) | buf[offset + 40 + 3]);
+    } else {
+      if (spec.proto != Proto::Raw) return false;
+    }
+
+    const std::uint16_t target_port = spec.local.port;
+    if (target_port > 0 && sport != target_port && dport != target_port) {
+      return false;
+    }
+
+    std::string saddr, daddr;
+    for (int i = 0; i < 16; i += 2) {
+      char b[8];
+      std::snprintf(b, sizeof b, "%s%x", i ? ":" : "",
+                    (unsigned)((buf[offset + 8 + i] << 8) | buf[offset + 8 + i + 1]));
+      saddr += b;
+      std::snprintf(b, sizeof b, "%s%x", i ? ":" : "",
+                    (unsigned)((buf[offset + 24 + i] << 8) | buf[offset + 24 + i + 1]));
+      daddr += b;
+    }
+
+    from = "[" + saddr + "]:" + std::to_string(sport) + " -> [" + daddr + "]:" +
+           std::to_string(dport);
+    return true;
+  }
+
+  return false;
+}
+
 }  // namespace
 
 const char* proto_name(Proto p) {
@@ -352,6 +456,39 @@ RecvSocket::~RecvSocket() {
 
 bool RecvSocket::open(const RecvSpec& spec, std::string& err) {
   spec_ = spec;
+  if (spec.capture) {
+#if defined(AF_PACKET) && defined(__linux__)
+    fd_ = ::socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (fd_ < 0) {
+      err = sys_err("socket(AF_PACKET) — capture mode needs root or CAP_NET_RAW");
+      return false;
+    }
+    if (!spec.iface.empty()) {
+      sockaddr_ll sll{};
+      sll.sll_family = AF_PACKET;
+      sll.sll_protocol = htons(ETH_P_ALL);
+      sll.sll_ifindex = static_cast<int>(::if_nametoindex(spec.iface.c_str()));
+      if (sll.sll_ifindex == 0) {
+        err = "unknown interface: " + spec.iface;
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+      }
+      if (::bind(fd_, reinterpret_cast<sockaddr*>(&sll), sizeof sll) != 0) {
+        err = sys_err("bind interface " + spec.iface);
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+      }
+    }
+    set_socket_timeouts(fd_, spec.timeout_ms);
+    return true;
+#else
+    err = "capture mode (AF_PACKET) is only supported on Linux";
+    return false;
+#endif
+  }
+
   const bool tcp = spec.proto == Proto::Tcp;
   const bool udp = spec.proto == Proto::Udp;
   const bool raw = spec.proto == Proto::Raw;
@@ -451,6 +588,35 @@ bool RecvSocket::run(const RxCallback& on_packet, std::string& err, bool* idle) 
   };
 
   while (spec.count == 0 || served < spec.count) {
+    if (spec.capture) {
+      int ready = wait_fd(fd_, spec.timeout_ms, POLLIN);
+      if (ready < 0) {
+        err = sys_err("poll");
+        ok = false;
+        break;
+      }
+      if (ready == 0) {
+        if (idle) *idle = true;
+        break;
+      }
+      ssize_t n = ::recv(fd_, buf.data(), buf.size(), 0);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        err = sys_err("recv");
+        ok = false;
+        break;
+      }
+      if (n == 0) break;
+
+      std::string from;
+      if (!match_capture_packet(buf.data(), static_cast<std::size_t>(n), spec, from)) {
+        continue;
+      }
+
+      deliver(buf.data(), static_cast<std::size_t>(n), from, nullptr, 0, -1);
+      continue;
+    }
+
     if (tcp && spec.listen) {
       int ready = wait_fd(fd_, spec.timeout_ms, POLLIN);
       if (ready < 0) {

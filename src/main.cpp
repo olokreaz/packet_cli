@@ -26,12 +26,13 @@ namespace {
 // ---------------------------------------------------------------- options ---
 
 struct Options {
-  std::string command = "send";  // send | recv | run | ir | build
+  std::string command = "send";  // send | recv | capture | run | ir | build
   std::string script;
   std::vector<std::string> extra_sources;  // --with: more translation units
   std::string out;
   std::string name;
   std::string json;  // --json TEXT|@FILE
+  std::string iface; // -i / --interface for capture mode
 
   // Built-in payload: send these bytes without compiling anything.
   std::string payload_text;
@@ -536,7 +537,7 @@ void show_packet(Session& s, const pk::u8* data, std::size_t len, const std::str
       std::printf("  (process_packet wrote %zu bytes; only recv sends replies)\n", s.rbuf.v.size());
   }
   // raw captures carry a real IP datagram; sockets hand over bare payload
-  std::printf("%s\n", rx_text(data, len, proto == 0).c_str());
+  std::printf("%s\n", rx_text(data, len, proto == 0 || s.o.command == "capture").c_str());
   if (s.o.hex) std::fputs(pk::hexdump(data, len).c_str(), stdout);
   std::fflush(stdout);
 }
@@ -661,6 +662,8 @@ pk::RecvSpec recv_spec(const Options& o) {
   spec.count = o.count;
   spec.timeout_ms = o.timeout_ms;
   spec.raw_ip_proto = o.raw_ip_proto;
+  spec.capture = (o.command == "capture");
+  spec.iface = o.iface;
   return spec;
 }
 
@@ -799,7 +802,7 @@ int cmd_build(const Options& o) {
 }
 
 bool is_command(const std::string& s) {
-  return s == "send" || s == "recv" || s == "run" || s == "ir" || s == "build" || s == "help";
+  return s == "send" || s == "recv" || s == "capture" || s == "run" || s == "ir" || s == "build" || s == "help";
 }
 
 }  // namespace
@@ -956,6 +959,11 @@ int main(int argc, char** argv) {
       o.no_reply = true;
     } else if (a == "--hex") {
       o.hex = true;
+    } else if (a == "--capture") {
+      o.command = "capture";
+    } else if (a == "-i" || a == "--interface") {
+      if (!need("--interface")) return 2;
+      o.iface = argv[++i];
     } else if (a == "--quiet") {
       o.quiet = true;
     } else if (a == "--verbose" || a == "-v") {
@@ -985,10 +993,18 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  if (o.script.empty() && o.expr.empty() && !o.payload_set && o.command != "recv")
+  if (o.script.empty() && o.expr.empty() && !o.payload_set && o.command != "recv" && o.command != "capture")
     return fail("a script, --expr or --payload is required");
   if (o.command == "recv" && o.peer.port == 0 && o.proto != pk::Proto::Raw)
     return fail("recv needs -port for tcp/udp");
+
+  if (o.command == "capture") {
+    if (o.peer.port == 0 && o.proto != pk::Proto::Raw)
+      return fail("capture mode needs -port / --port (e.g. --port 2281)");
+    o.no_reply = true;
+    if (!o.count_set) o.count = 0;
+    if (o.timeout_ms == 2000) o.timeout_ms = 0;
+  }
 
   Session s;
   s.o = o;
@@ -1012,8 +1028,8 @@ int main(int argc, char** argv) {
 
   if (!prepare_args(s, err)) return fail(err);
 
-  if (o.command == "recv") {
-    // Bind before clang runs: compiling a script takes a moment and a packet
+  if (o.command == "recv" || o.command == "capture") {
+    // Bind/open socket before clang runs: compiling a script takes a moment and a packet
     // that arrives during it must not be dropped.
     pk::RecvSocket sock;
     if (!sock.open(recv_spec(o), err)) return fail(err);
