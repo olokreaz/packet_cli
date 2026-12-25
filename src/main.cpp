@@ -1,5 +1,8 @@
 // packet_cli — send/receive TCP, UDP and raw packets built by a .cpp script.
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/capability.h>
+#endif
 #include <sys/stat.h>
 
 #include <cctype>
@@ -164,9 +167,55 @@ int fail(const std::string& msg) {
   return 1;
 }
 
+bool ensure_raw_privileges(std::string& err) {
+  if (::geteuid() == 0) return true;
+#if defined(__linux__)
+  cap_t caps = cap_get_proc();
+  if (caps) {
+    cap_flag_value_t val = CAP_CLEAR;
+    cap_get_flag(caps, CAP_NET_RAW, CAP_EFFECTIVE, &val);
+    cap_free(caps);
+    if (val == CAP_SET) return true;
+  }
+#endif
+
+  std::fprintf(stderr, "packet_cli: operation requires CAP_NET_RAW or root.\\n");
+  if (!::isatty(STDIN_FILENO)) {
+    err = "raw/capture mode requires root or CAP_NET_RAW (run: sudo setcap cap_net_raw+eip <binary>)";
+    return false;
+  }
+
+  std::fprintf(stderr, "Set capability automatically via sudo setcap? [Y/n] ");
+  std::fflush(stderr);
+
+  char ans[32] = {0};
+  if (!std::fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y' && ans[0] != '\n')) {
+    err = "cancelled by user; run 'sudo setcap cap_net_raw+eip <binary>' manually";
+    return false;
+  }
+
+  char self_path[1024] = {0};
+  ssize_t len = ::readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
+  if (len <= 0) {
+    err = "cannot resolve binary path via /proc/self/exe";
+    return false;
+  }
+  self_path[len] = '\0';
+
+  std::string cmd = "sudo setcap cap_net_raw+eip " + std::string(self_path);
+  std::fprintf(stderr, "running: %s\n", cmd.c_str());
+  int rc = ::system(cmd.c_str());
+  if (rc != 0) {
+    err = "sudo setcap failed";
+    return false;
+  }
+
+  std::fprintf(stderr, "capability set, retrying...\n");
+  return true;
+}
+
 bool read_text_file(const std::string& path, std::string& out) {
   std::ifstream in(path, std::ios::binary);
-  if (!in) return false;
   out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   return true;
 }
@@ -998,12 +1047,16 @@ int main(int argc, char** argv) {
   if (o.command == "recv" && o.peer.port == 0 && o.proto != pk::Proto::Raw)
     return fail("recv needs -port for tcp/udp");
 
-  if (o.command == "capture") {
-    if (o.peer.port == 0 && o.proto != pk::Proto::Raw)
-      return fail("capture mode needs -port / --port (e.g. --port 2281)");
-    o.no_reply = true;
-    if (!o.count_set) o.count = 0;
-    if (o.timeout_ms == 2000) o.timeout_ms = 0;
+  if (o.command == "capture" || o.proto == pk::Proto::Raw) {
+    if (o.command == "capture") {
+      if (o.peer.port == 0 && o.proto != pk::Proto::Raw)
+        return fail("capture mode needs -port / --port (e.g. --port 2281)");
+      o.no_reply = true;
+      if (!o.count_set) o.count = 0;
+      if (o.timeout_ms == 2000) o.timeout_ms = 0;
+    }
+    std::string priv_err;
+    if (!ensure_raw_privileges(priv_err)) return fail(priv_err);
   }
 
   Session s;

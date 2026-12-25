@@ -648,6 +648,71 @@ private:
 };
 
 // ------------------------------------------------------------------ dumps ---
+// Pretty print a struct / object fields in script code:
+//
+//   struct B { int x = 10; std::string s = "test"; PK_STRUCT(B, PKF(x), PKF(s)); };
+//   struct A { int a = 1; B b; PK_STRUCT(A, PKF(a), PKF(b)); };
+//
+//   A obj;
+//   pk::print(obj);       // A { a = 1, b = B { x = 10, s = "test" } }
+//   pk::print(&obj);      // A { a = 1, b = B { x = 10, s = "test" } }
+//
+template <class T, class = void>
+struct HasReflectPrint : std::false_type {};
+
+template <class T>
+struct HasReflectPrint<T, std::void_t<decltype(std::declval<T>().pk_reflect_print())>> : std::true_type {};
+
+template <class T, class = void>
+struct HasBeginEnd : std::false_type {};
+
+template <class T>
+struct HasBeginEnd<T, std::void_t<decltype(std::declval<T>().begin()), decltype(std::declval<T>().end())>> : std::true_type {};
+
+class PrettyPrinter {
+public:
+  template <class T>
+  static void print_val(const T& v) {
+    using RawT = std::remove_cv_t<std::remove_reference_t<T>>;
+    if constexpr (std::is_pointer_v<RawT>) {
+      if (!v) { std::printf("null"); }
+      else { print_val(*v); }
+    } else if constexpr (HasReflectPrint<RawT>::value) {
+      v.pk_reflect_print();
+    } else if constexpr (std::is_same_v<RawT, std::string> || std::is_same_v<RawT, std::string_view>) {
+      std::printf("\"%.*s\"", static_cast<int>(v.size()), v.data());
+    } else if constexpr (std::is_same_v<RawT, const char*> || std::is_same_v<RawT, char*>) {
+      if (v) std::printf("\"%s\"", v); else std::printf("null");
+    } else if constexpr (HasBeginEnd<RawT>::value) {
+      std::printf("[");
+      bool first = true;
+      for (const auto& elem : v) {
+        if (!first) std::printf(", ");
+        first = false;
+        print_val(elem);
+      }
+      std::printf("]");
+    } else if constexpr (std::is_same_v<RawT, bool>) {
+      std::printf("%s", v ? "true" : "false");
+    } else if constexpr (std::is_integral_v<RawT> && std::is_signed_v<RawT>) {
+      std::printf("%lld", static_cast<long long>(v));
+    } else if constexpr (std::is_integral_v<RawT>) {
+      std::printf("%llu", static_cast<unsigned long long>(v));
+    } else if constexpr (std::is_floating_point_v<RawT>) {
+      std::printf("%g", static_cast<double>(v));
+    } else {
+      std::printf("?");
+    }
+  }
+};
+
+template <class T>
+inline void print(const T& val) {
+  PrettyPrinter::print_val(val);
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
 // xxd-style dump straight to stdout, for process_packet():
 //
 //   extern "C" void process_packet(const pk::u8* data, pk::usize len, ...) {
@@ -709,20 +774,23 @@ inline void xxd(const void* data, usize len, usize width = 16) {
 
 template <class T>
 inline T parse_value(const char* text) {
+  using RawT = std::remove_cv_t<std::remove_reference_t<T>>;
   const char* t = text ? text : "";
-  if constexpr (std::is_same_v<T, std::string>) {
+  if constexpr (std::is_same_v<RawT, std::string>) {
     return std::string(t);
-  } else if constexpr (std::is_same_v<T, Json>) {
+  } else if constexpr (std::is_same_v<RawT, Json>) {
     return Json(t);
-  } else if constexpr (std::is_same_v<T, bool>) {
+  } else if constexpr (std::is_same_v<RawT, bool>) {
     return std::strcmp(t, "true") == 0 || std::strcmp(t, "1") == 0 ||
            std::strcmp(t, "yes") == 0 || std::strcmp(t, "on") == 0;
-  } else if constexpr (std::is_floating_point_v<T>) {
-    return static_cast<T>(std::strtod(t, nullptr));
-  } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
-    return static_cast<T>(std::strtoll(t, nullptr, 0));  // decimal, 0x.., 0..
-  } else if constexpr (std::is_integral_v<T>) {
-    return static_cast<T>(std::strtoull(t, nullptr, 0));
+  } else if constexpr (std::is_floating_point_v<RawT>) {
+    return static_cast<RawT>(std::strtod(t, nullptr));
+  } else if constexpr (std::is_integral_v<RawT> && std::is_signed_v<RawT>) {
+    return static_cast<RawT>(std::strtoll(t, nullptr, 0));  // decimal, 0x.., 0..
+  } else if constexpr (std::is_integral_v<RawT>) {
+    return static_cast<RawT>(std::strtoull(t, nullptr, 0));
+  } else if constexpr (HasReflectPrint<RawT>::value || HasBeginEnd<RawT>::value) {
+    return RawT{};
   } else {
     static_assert(!sizeof(T), "pk::field: unsupported field type");
     return T{};
@@ -734,12 +802,25 @@ public:
   const char* name;
   void* obj;
   void (*set)(void* obj, const char* text);
+  void (*print)(const void* obj);
 };
 
 template <class T>
 inline Field field(const char* name, T& value) {
-  return Field{name, &value,
-               [](void* obj, const char* text) { *static_cast<T*>(obj) = parse_value<T>(text); }};
+  using RawT = std::remove_cv_t<std::remove_reference_t<T>>;
+  return Field{name, const_cast<RawT*>(&value),
+               [](void* obj, const char* text) {
+                 if constexpr (!std::is_const_v<T>) {
+                   if constexpr (HasReflectPrint<RawT>::value) {
+                     // Nested struct bind from JSON if needed
+                   } else if constexpr (HasBeginEnd<RawT>::value && !std::is_same_v<RawT, std::string>) {
+                     // Vector/container field
+                   } else {
+                     *static_cast<RawT*>(obj) = parse_value<RawT>(text);
+                   }
+                 }
+               },
+               [](const void* obj) { PrettyPrinter::print_val(*static_cast<const RawT*>(obj)); }};
 }
 
 // Fills `fields` from ctx->args, then from ctx->json. Returns how many were set.
@@ -785,7 +866,17 @@ inline int apply(const Ctx* ctx, std::initializer_list<Field> fields) {
   return filled;
 }
 
-// 4-byte IPv4 address from an integer, e.g. ip4(127, 0, 0, 1).
+inline void print_fields(const char* struct_name, std::initializer_list<Field> fields) {
+  std::printf("%s { ", struct_name);
+  bool first = true;
+  for (const Field& f : fields) {
+    if (!first) std::printf(", ");
+    first = false;
+    std::printf("%s = ", f.name);
+    if (f.print && f.obj) f.print(f.obj); else std::printf("null");
+  }
+  std::printf(" }");
+}
 inline void ip4(u8 out[4], u8 a, u8 b, u8 c, u8 d) {
   out[0] = a;
   out[1] = b;
@@ -797,3 +888,15 @@ inline void ip4(u8 out[4], u8 a, u8 b, u8 c, u8 d) {
 
 // Short form of pk::field("name", name) for a field that is in scope.
 #define PKF(name) ::pk::field(#name, name)
+
+#define PK_STRUCT(type, ...) \
+  void pk_reflect_print() const { \
+    auto* self = const_cast<type*>(this); \
+    (void)self; \
+    ::pk::print_fields(#type, { __VA_ARGS__ }); \
+  } \
+  void bind(const ::pk::Ctx* ctx) { \
+    auto* self = this; \
+    (void)self; \
+    ::pk::apply(ctx, { __VA_ARGS__ }); \
+  }

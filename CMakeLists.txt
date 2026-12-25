@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(packet_cli VERSION 0.3.0 LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE)
@@ -40,7 +40,12 @@ target_compile_definitions(packet_cli PRIVATE
   ${LLVM_DEFINITIONS}
 )
 target_compile_options(packet_cli PRIVATE -Wall -Wextra -Wno-unused-parameter)
+find_library(CAP_LIB cap)
+
 target_link_libraries(packet_cli PRIVATE clang-cpp LLVM)
+if(CAP_LIB)
+  target_link_libraries(packet_cli PRIVATE ${CAP_LIB})
+endif()
 
 install(TARGETS packet_cli RUNTIME DESTINATION bin)
 # includes packet/pk.cppm: scripts can `import pk;` against an installed tree too

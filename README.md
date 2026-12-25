@@ -83,17 +83,28 @@ cmake --build build -j"$(nproc)"
 Для тестов (`tests/e2e.sh`, `tests/raw_netns.sh`) нужны `python` (python3), `iproute2`
 (`ss`) и `util-linux` (`unshare`) — в обычной системе уже стоят.
 
-### Права на raw-сокеты
+### Права на raw-сокеты и захват трафика (`--raw`, `--capture`)
 
-`--raw` требует `CAP_NET_RAW`. Вместо `sudo` на каждый запуск можно один раз выдать
-capability бинарнику (`setcap` из пакета `libcap`, уже стоит):
+Режимы `--raw` и `capture` требуют `CAP_NET_RAW` или `root` для работы с raw-сокетами и `AF_PACKET`.
+
+При запуске без нужных привилегий `packet_cli` автоматически предложит выдать `CAP_NET_RAW` бинарнику через `sudo setcap`:
+
+```bash
+packet_cli capture --port 2281 --proto tcp
+# packet_cli: capture requires CAP_NET_RAW or root.
+# Set capability automatically via sudo setcap? [Y/n] y
+# [sudo] password for user:
+# capability set, retrying...
+```
+
+Ручной вариант выдать права бинарнику один раз (без необходимости постоянного `sudo`):
 
 ```bash
 sudo setcap cap_net_raw+eip build/packet_cli
 getcap build/packet_cli          # cap_net_raw=eip
 ```
 
-Альтернатива без изменения бинарника — гонять raw в приватном netns:
+Альтернатива без изменения бинарника — гонять raw/capture в приватном netns:
 `unshare -r -n …` (см. `tests/raw_netns.sh`).
 
 ## Сборка на других дистрибутивах
@@ -461,6 +472,36 @@ extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) {
 
 Каждая единица кэшируется отдельно (`cache 2/2`), `build` сшивает их в один `.so`
 (`clang++ -shared a.cpp b.cpp`), `ir` печатает IR каждого модуля с заголовком-путём.
+
+## Форматирование и вывод структур: `PK_STRUCT` и `pk::print`
+
+Чтобы в скрипте красиво печатать C++ структуры с полями и вложенными структурами (в стиле `A { a = 42, b = B { x = 10, s = "nested struct" } }`), объявите макрос `PK_STRUCT` внутри структуры:
+
+```cpp
+#include "packet/script_api.hpp"
+
+struct B {
+  int x = 10;
+  std::string s = "nested struct";
+  PK_STRUCT(B, PKF(x), PKF(s));
+};
+
+struct A {
+  int a = 42;
+  B b;
+  std::vector<int> numbers = {1, 2, 3};
+  bool active = true;
+  PK_STRUCT(A, PKF(a), PKF(b), PKF(numbers), PKF(active));
+};
+
+extern "C" void payload(pk::Buffer& out, const pk::Ctx* ctx) {
+  A obj;
+  pk::print(obj);   // печатает A { a = 42, b = B { x = 10, s = "nested struct" }, numbers = [1, 2, 3], active = true }
+  pk::print(&obj);  // работает так же для указателей / ссылок
+}
+```
+
+`PK_STRUCT` одновременно связывает структуру с командной строкой/JSON (через `bind(ctx)`) и регистрирует поля для отображения в `pk::print()`.
 
 ## Живая перезагрузка: `--watch-script`
 
